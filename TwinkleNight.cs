@@ -10,6 +10,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -180,6 +181,7 @@ static class NightLight
     public static bool IsOn() { return Read(State).Data.Has(0); }
 
     // 0 when off, else the slider position.
+    [MethodImpl(MethodImplOptions.Synchronized)]
     public static int Strength() { return IsOn() ? Slider : 0; }
 
     // Where the Windows slider stands, also while Night Light is off.
@@ -194,6 +196,7 @@ static class NightLight
             int kelvin = (int)(z >> 1) ^ -(int)(z & 1);
             return Config.Clamp((int)Math.Round((6500 - kelvin) / 53.0), 1, 100);
         }
+        [MethodImpl(MethodImplOptions.Synchronized)]
         set
         {
             var r = Read(Settings);
@@ -205,6 +208,7 @@ static class NightLight
     public static bool WindowsSchedule
     {
         get { return Read(Settings).Data.Has(Enabled); }
+        [MethodImpl(MethodImplOptions.Synchronized)]
         set
         {
             var r = Read(Settings);
@@ -214,6 +218,7 @@ static class NightLight
         }
     }
 
+    [MethodImpl(MethodImplOptions.Synchronized)]
     public static void Set(int strength)
     {
         if (strength <= 0) { Switch(false); return; }
@@ -411,6 +416,16 @@ static class Native
         string kind;
         Top(p, out kind);
         return kind.StartsWith("Shell_") || kind == "NotifyIconOverflowWindow" || kind == "TopLevelWindowForOverflowXamlIsland";
+    }
+
+    // True with the taskbar's place when p is on the taskbar itself.
+    public static bool Taskbar(Point p, out Rectangle bar)
+    {
+        string kind;
+        Rect r = new Rect();
+        bool yes = GetWindowRect(Top(p, out kind), out r) && (kind == "Shell_TrayWnd" || kind == "Shell_SecondaryTrayWnd");
+        bar = Rectangle.FromLTRB(r.L, r.T, r.R, r.B);
+        return yes;
     }
 
     static bool Covers(Rectangle m)
@@ -678,7 +693,7 @@ class Wheel
 static class Look
 {
     public static readonly Color Back = Color.FromArgb(28, 27, 26), Field = Color.FromArgb(46, 44, 42), Edge = Color.FromArgb(92, 88, 84),
-        Ink = Color.FromArgb(242, 238, 232), Soft = Color.FromArgb(176, 169, 160), Warm = Color.FromArgb(255, 164, 72);
+        Ink = Color.FromArgb(242, 238, 232), Soft = Color.FromArgb(176, 169, 160), Foot = Color.FromArgb(20, 19, 18), Warm = Color.FromArgb(255, 164, 72);
     public static readonly Font Text = new Font("Segoe UI", 10f), Big = new Font("Segoe UI Semibold", 15f);
 }
 
@@ -752,12 +767,186 @@ class Slider : Control
     }
 }
 
+// Does slow work for a slider on its own thread. Values that come in meanwhile are skipped, except the last one.
+class Latest
+{
+    readonly object gate = new object();
+    int value = -1;
+
+    public Latest(Action<int> work)
+    {
+        new Thread(() =>
+        {
+            while (true)
+            {
+                int v;
+                lock (gate)
+                {
+                    while (value < 0) Monitor.Wait(gate);
+                    v = value; value = -1;
+                }
+                try { work(v); } catch (Exception) { }
+            }
+        }) { IsBackground = true }.Start();
+    }
+
+    public void Set(int v) { lock (gate) { value = v; Monitor.Pulse(gate); } }
+    public void Drop() { lock (gate) value = -1; }
+}
+
+class RoundButton : Button
+{
+    bool on, over;
+    public bool On { get { return on; } set { if (on == value) return; on = value; Invalidate(); AccessibilityNotifyClients(AccessibleEvents.StateChange, -1); } }
+
+    public RoundButton() { SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true); }
+
+    class Acc : ButtonBaseAccessibleObject
+    {
+        readonly RoundButton b;
+        public Acc(RoundButton b) : base(b) { this.b = b; }
+        public override AccessibleStates State { get { return base.State | (b.on ? AccessibleStates.Checked : 0); } }
+    }
+    protected override AccessibleObject CreateAccessibilityInstance() { return new Acc(this); }
+    protected override void OnMouseEnter(EventArgs e) { over = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { over = false; Invalidate(); base.OnMouseLeave(e); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Parent.BackColor);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        int d = Height / 3;
+        using (var p = new GraphicsPath())
+        {
+            p.AddArc(1, 1, d, d, 180, 90); p.AddArc(Width - d - 2, 1, d, d, 270, 90);
+            p.AddArc(Width - d - 2, Height - d - 2, d, d, 0, 90); p.AddArc(1, Height - d - 2, d, d, 90, 90);
+            p.CloseFigure();
+            using (var b = new SolidBrush(on ? Look.Warm : over ? Look.Edge : Look.Field)) g.FillPath(b, p);
+            if (Focused && ShowFocusCues) using (var pen = new Pen(on ? Look.Ink : Look.Warm, 2)) g.DrawPath(pen, p);
+        }
+        TextRenderer.DrawText(g, Text, Font, ClientRectangle, on ? Look.Back : Look.Ink, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+    }
+}
+
+// The panel that opens next to the tray icon. It closes when you click anywhere else.
+class Flyout : Form
+{
+    readonly App app;
+    readonly float k;
+    readonly Slider bright, light;
+    readonly Label brightText, brightNote, lightText, lightNote;
+    readonly RoundButton bed;
+    bool showing;               // sliders are being filled in, not moved by hand
+    int moved;
+    public int HidAt = Environment.TickCount - 100000;
+
+    public Flyout(App app)
+    {
+        this.app = app;
+        using (var g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96f;
+        Text = "Twinkle Night"; Icon = app.Star; Font = Look.Text; BackColor = Look.Back; ForeColor = Look.Ink;
+        FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.Manual; ShowInTaskbar = false; TopMost = true;
+        ClientSize = S(340, 208);
+        bright = Row("Brightness", 14, out brightText, out brightNote, app.SetBrightness);
+        light = Row("Night light", 80, out lightText, out lightNote, v => { moved = Environment.TickCount; app.SetLight(v); });
+        var foot = new Panel { BackColor = Look.Foot, Location = P(0, 150), Size = S(340, 58) };
+        Controls.Add(foot);
+        bed = new RoundButton { Text = "Bed mode", Location = P(14, 12), Size = S(152, 34) };
+        bed.Click += (o, e) => { if (!app.Engine.Bed) Away(); app.ToggleBed(); };
+        var more = new RoundButton { Text = "More settings", Location = P(174, 12), Size = S(152, 34) };
+        more.Click += (o, e) => { Away(); app.Open(); };
+        foot.Controls.Add(bed); foot.Controls.Add(more);
+        var tip = new ToolTip();
+        tip.SetToolTip(bed, "Brightness 0 and night light 100%. Double-clicking the tray icon does the same.");
+        Deactivate += (o, e) => Away();
+    }
+
+    Point P(int x, int y) { return new Point((int)(x * k), (int)(y * k)); }
+    Size S(int w, int h) { return new Size((int)(w * k), (int)(h * k)); }
+
+    protected override CreateParams CreateParams { get { var c = base.CreateParams; c.ExStyle |= 0x80; return c; } }   // not in Alt+Tab
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int round = 2;
+        Native.DwmSetWindowAttribute(Handle, 33, ref round, 4);     // Windows 11 corners and shadow
+    }
+
+    protected override bool ProcessCmdKey(ref Message m, Keys key)
+    {
+        if (key != Keys.Escape) return base.ProcessCmdKey(ref m, key);
+        Away();
+        return true;
+    }
+
+    Slider Row(string name, int y, out Label text, out Label note, Action<int> set)
+    {
+        var title = new Label { Text = name, Location = P(16, y), AutoSize = true };
+        Controls.Add(title);
+        var n = new Label { ForeColor = Look.Soft, Location = new Point(title.Right + (int)(4 * k), title.Top), AutoSize = true };
+        var t = new Label { Font = Look.Big, Location = P(262, y + 22), Size = S(66, 32), TextAlign = ContentAlignment.MiddleRight };
+        var s = new Slider(name, 0) { Location = P(11, y + 24), Size = S(250, 30) };
+        s.Changed += () => { t.Text = s.Value + "%"; if (!showing) set(s.Value); };
+        Controls.Add(n); Controls.Add(t); Controls.Add(s);
+        text = t; note = n;
+        return s;
+    }
+
+    // Fills in what is true now. A slider that is in use is left alone.
+    public void Fill()
+    {
+        showing = true;
+        int v = app.Brightness;
+        bright.Enabled = v >= 0;
+        if (v >= 0 && !bright.Capture) bright.Value = v;
+        brightText.Text = v >= 0 ? bright.Value + "%" : "";
+        brightNote.Text = v == -1 ? "no screen answers" : "";
+        if (!light.Capture && Environment.TickCount - moved > 1000)
+            try { light.Value = NightLight.Strength(); } catch (Exception) { }
+        lightText.Text = light.Value + "%";
+        lightNote.Text = app.Until();
+        bed.On = app.Engine.Bed;
+        showing = false;
+    }
+
+    public void Open()
+    {
+        Fill();
+        // Over the end of the taskbar, where Windows opens its own panels.
+        Rectangle bar;
+        bool known = Native.Taskbar(Cursor.Position, out bar);
+        var a = (known ? Screen.FromPoint(Cursor.Position) : Screen.PrimaryScreen).WorkingArea;
+        int gap = (int)(12 * k), x = a.Right - Width - gap, y = a.Bottom - Height - gap;
+        if (known && bar.Width > bar.Height)
+        {
+            if (bar.Top > a.Top + a.Height / 2) y = Math.Min(a.Bottom, bar.Top) - Height - gap;
+            else y = Math.Max(a.Top, bar.Bottom) + gap;
+        }
+        else if (known)
+        {
+            if (bar.Left > a.Left + a.Width / 2) x = Math.Min(a.Right, bar.Left) - Width - gap;
+            else x = Math.Max(a.Left, bar.Right) + gap;
+        }
+        Location = new Point(x, y);
+        ActiveControl = bright.Enabled ? bright : light;
+        Show();
+        Activate();
+    }
+
+    public void Away()
+    {
+        if (!Visible) return;
+        HidAt = Environment.TickCount;
+        Hide();
+    }
+}
+
 class SettingsWindow : Form
 {
     readonly App app;
     Label status;
-    Slider light;
-    bool reading;
     readonly Panel body = new Panel();
     readonly float k;
 
@@ -784,15 +973,6 @@ class SettingsWindow : Form
     }
 
     public void ShowStatus(string s) { if (status.Text != s) status.Text = s; }
-
-    // -1: no monitor answers.
-    public void ShowBrightness(int v)
-    {
-        light.Enabled = v >= 0;
-        reading = true;
-        light.Value = v;
-        reading = false;
-    }
 
     TextBox Box(string name, string text, int x, int y, int w)
     {
@@ -844,16 +1024,6 @@ class SettingsWindow : Form
         body.SuspendLayout();
         foreach (Control old in body.Controls.Cast<Control>().ToArray()) old.Dispose();
         int y = 0;
-        body.Controls.Add(new Label { Text = "Brightness", Font = Look.Big, Location = P(20, y), AutoSize = true });
-        y += 34;
-        body.Controls.Add(new Label { Text = "All screens", Location = P(22, y), Size = S(96, 28), TextAlign = ContentAlignment.MiddleLeft });
-        light = Level("Brightness", Math.Max(0, app.Brightness), y, v => { if (!reading) app.SetBrightness(v); });
-        light.Enabled = app.Brightness >= 0;
-        y += 38;
-        body.Controls.Add(new Label { Text = "Double-click the tray icon for bed mode: brightness 0 and night light 100%. Double-click again to go back.", ForeColor = Look.Soft, Location = P(22, y), Size = S(392, 40) });
-        y += 50;
-        Rule(y);
-        y += 14;
         body.Controls.Add(new Label { Text = "Night light", Font = Look.Big, Location = P(20, y), AutoSize = true });
         y += 32;
         status = new Label { Text = app.Status(), ForeColor = Look.Soft, Location = P(22, y), Size = S(392, 38) };
@@ -909,7 +1079,9 @@ class SettingsWindow : Form
         Rule(y);
         y += 16;
         Check("Start with Windows", App.AtLogin, 24, y, v => App.AtLogin = v);
-        y += 42;
+        y += 36;
+        body.Controls.Add(new Label { Text = "Click the tray icon for brightness. Double-click it for bed mode: brightness 0 and night light 100%.", ForeColor = Look.Soft, Location = P(22, y), Size = S(392, 40) });
+        y += 50;
         body.Size = S(438, y);
         ClientSize = new Size(body.Width, body.Top + body.Height);
         body.ResumeLayout();
@@ -920,13 +1092,15 @@ class App : ApplicationContext
 {
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", RunName = "TwinkleNight";
     public readonly Icon Star = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-    public int Brightness = -1;         // percent, -1 until a monitor answers
+    public int Brightness = -2;         // percent, -1 when no monitor answers, -2 not read yet
     public readonly Engine Engine;
     readonly NotifyIcon tray;
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer(), later = new System.Windows.Forms.Timer { Interval = 200 },
         click = new System.Windows.Forms.Timer { Interval = SystemInformation.DoubleClickTime };
     readonly SynchronizationContext ui;
     readonly Wheel wheel;
+    readonly Flyout panel;
+    readonly Latest lightJob = new Latest(NightLight.Set);
     SettingsWindow window;
     bool bed;
     int asked;                  // goes up when the brightness changes, so a slow read from before can't undo it
@@ -947,11 +1121,18 @@ class App : ApplicationContext
         menu.Items.Add("Settings", null, (o, e) => Open());
         menu.Items.Add("Quit", null, (o, e) => Quit());
         tray = new NotifyIcon { Icon = new Icon(Assembly.GetExecutingAssembly().GetManifestResourceStream("icon.ico"), SystemInformation.SmallIconSize), ContextMenuStrip = menu, Visible = true };
-        // One click opens the window, but only once it can't be the first half of a double-click.
-        tray.MouseClick += (o, e) => { if (e.Button == MouseButtons.Left) click.Start(); };
-        tray.MouseDoubleClick += (o, e) => { if (e.Button == MouseButtons.Left) { click.Stop(); ToggleBed(); } };
-        click.Tick += (o, e) => { click.Stop(); Open(); };
-        wheel = new Wheel(tray, ReadBrightness, turn => { if (Brightness >= 0) { SetBrightness(Config.Clamp(Brightness + 5 * turn, 0, 100)); tray.Text = "Brightness " + Brightness + "%"; if (window != null) window.ShowBrightness(Brightness); } });
+        panel = new Flyout(this);
+        tray.MouseClick += (o, e) =>
+        {
+            // A click outside closes the panel, also when that click is on the icon: then it was meant to close it.
+            if (e.Button != MouseButtons.Left || Environment.TickCount - panel.HidAt < 400) return;
+            // From the box of hidden icons the panel would cover the icon, so wait until it can't be a double-click.
+            Rectangle bar;
+            if (Native.Taskbar(Cursor.Position, out bar)) panel.Open(); else click.Start();
+        };
+        tray.MouseDoubleClick += (o, e) => { if (e.Button == MouseButtons.Left) { click.Stop(); panel.Away(); ToggleBed(); } };
+        click.Tick += (o, e) => { click.Stop(); panel.Open(); };
+        wheel = new Wheel(tray, ReadBrightness, turn => { if (Brightness >= 0) { SetBrightness(Config.Clamp(Brightness + 5 * turn, 0, 100)); tray.Text = "Brightness " + Brightness + "%"; Refill(); } });
         timer.Tick += (o, e) => Tick();
         later.Tick += (o, e) => { later.Stop(); Save(); Tick(); };
         SystemEvents.SessionEnded += (o, e) => { LeaveBed(); if (!AtLogin) GiveBack(); };
@@ -959,6 +1140,7 @@ class App : ApplicationContext
         ThreadPool.RegisterWaitForSingleObject(show, (o, late) => ui.Post(x => Open(), null), null, -1, false);
         Tick();
         timer.Start();
+        ReadBrightness();
         if (!quiet) Open();
     }
 
@@ -973,8 +1155,12 @@ class App : ApplicationContext
         return true;
     }
 
-    void ToggleBed()
+    void Refill() { if (panel.Visible) panel.Fill(); }
+    public void SetLight(int v) { lightJob.Set(v); }
+
+    public void ToggleBed()
     {
+        lightJob.Drop();
         Engine.Bed = !Engine.Bed;
         if (Engine.Bed)
             try { Engine.Cfg.BedLight = NightLight.Strength(); Engine.Cfg.BedSlider = NightLight.Slider; Save(); } catch (Exception) { }
@@ -1002,7 +1188,7 @@ class App : ApplicationContext
         ThreadPool.QueueUserWorkItem(x =>
         {
             int v = Screens.Get();
-            ui.Post(y => { if (mine != asked) return; Brightness = v; if (window != null) window.ShowBrightness(v); }, null);
+            ui.Post(y => { if (mine != asked) return; Brightness = v; Refill(); }, null);
         });
     }
 
@@ -1018,28 +1204,33 @@ class App : ApplicationContext
         {
             bed = Engine.Bed;
             asked++;
-            Brightness = bed ? 0 : -1;          // read again once the screens have settled
+            Brightness = bed ? 0 : -2;          // read again once the screens have settled
             Screens.Bed(bed);
             if (!bed) LightBack();
         }
         timer.Interval = Engine.Away ? 250 : 2000;   // quick to go back when you touch the mouse
         string s = Status();
-        tray.Text = s.Length > 63 ? s.Substring(0, 63) : s;
+        Refill();
         if (window != null) window.ShowStatus(s);
+        s = "Night light: " + s;
+        tray.Text = s.Length > 63 ? s.Substring(0, 63) : s;
+    }
+
+    // "until 11:00 AM": when what is showing now changes by itself.
+    public string Until()
+    {
+        int m = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
+        Slot now = Engine.Cfg.Current(m), next = Engine.Cfg.Next(m);
+        if (Engine.Bed) next = Engine.Cfg.Slots.Where(x => x.Strength == 0).OrderBy(x => (x.Minute - m + 1439) % 1440).FirstOrDefault();
+        return next == null || (next == now && !Engine.Bed) ? "" : "until " + Config.TimeText(next.Minute);
     }
 
     public string Status()
     {
         if (Engine.Error != null) return Engine.Error;
-        int m = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
-        Slot now = Engine.Cfg.Current(m), next = Engine.Cfg.Next(m);
-        if (Engine.Bed)
-        {
-            var off = Engine.Cfg.Slots.Where(x => x.Strength == 0).OrderBy(x => (x.Minute - m + 1439) % 1440).FirstOrDefault();
-            return "Bed mode" + (off == null ? "" : " until " + Config.TimeText(off.Minute));
-        }
-        if (now == null) return "No times set";
-        return (now.Strength == 0 ? "Off" : now.Strength + "%") + (next == now ? "" : " until " + Config.TimeText(next.Minute));
+        Slot now = Engine.Cfg.Current(DateTime.Now.Hour * 60 + DateTime.Now.Minute);
+        if (now == null && !Engine.Bed) return "No times set";
+        return ((Engine.Bed ? "Bed mode" : now.Strength == 0 ? "Off" : now.Strength + "%") + " " + Until()).Trim();
     }
 
     public void Changed() { later.Stop(); later.Start(); }
@@ -1049,14 +1240,13 @@ class App : ApplicationContext
         try { Engine.Cfg.Save(); } catch (Exception e) { Engine.Error = "Could not save: " + e.Message; }
     }
 
-    void Open()
+    public void Open()
     {
         if (window == null)
         {
             window = new SettingsWindow(this);
             window.FormClosed += (o, e) => window = null;
             window.Show();
-            ReadBrightness();
         }
         window.Activate();
     }

@@ -2,19 +2,24 @@
 
 A small Windows tray app for getting ready for bed. Double-click its icon and every monitor goes to
 brightness 0 with Night Light at 100%. Double-click again and everything goes back to how it was. If
-you leave it on, it ends by itself when your night does (11 AM in the picture).
+you leave it on, it ends by itself when your night does (11 AM unless you change it).
 
-![The Twinkle Night window: a brightness slider, night light times and an idle option](window.png)
+![The panel over the tray: brightness and night light sliders, Bed mode and More settings](panel.png)
 
 ## What it does
 
-- **Bed mode:** double-click the tray icon, or right-click it and pick Bed mode.
+- **Panel:** click the tray icon for brightness and Night Light sliders. Click anywhere else and it closes.
+- **Bed mode:** double-click the tray icon, or use the button in the panel.
 - **Brightness:** one slider for all monitors. Scrolling on the tray icon changes it too, 5% a step.
 - **Night Light times:** as many as you want, each with its own strength. Windows has one strength for
   the whole night. It starts with 50% at 11 PM and off at 11 AM, in place of your Windows schedule.
   Bed mode ends at the next time set to 0%.
 - **Idle (off by default):** a different strength after some minutes without mouse or keyboard. A full
   screen game or video doesn't count as idle.
+
+Times, idle and starting with Windows are under More settings:
+
+![The settings window: night light times, the idle option and starting with Windows](window.png)
 
 It uses Windows' own Night Light, so screenshots and color profiles stay as they are. If the PC crashes
 in bed mode, the screens go back to their old brightness the next time the app starts.
