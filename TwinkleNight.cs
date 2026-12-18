@@ -286,15 +286,27 @@ class Rule
         return DateTime.MaxValue;
     }
 
-    public string Title() { return Name != "" ? Name : Summary(); }
-    public string Summary() { return (Idle > 0 ? "Idle " + Idle + " min" : "Always") + ": " + Effect(true, true); }
+    // What it does, the way a person would say it: "Mon to Fri nights, 10 PM to 8 AM: after 3 min away, brightness 0%".
+    // A window that crosses midnight says nights, so the days read as the nights it starts on.
+    public string Sentence()
+    {
+        var f = CultureInfo.CurrentCulture.DateTimeFormat;
+        var a = f.AbbreviatedDayNames;
+        bool night = From > To;
+        string days = Days == 127 ? (night ? "Every night" : "Every day") : Days == 62 ? (night ? a[1] + " to " + a[5] + " nights" : "Weekdays")
+            : Days == 65 ? (night ? a[6] + " and " + a[0] + " nights" : "Weekends") : Days == 0 ? "No days picked"
+            : string.Join(", ", Enumerable.Range(0, 7).Select(j => ((int)f.FirstDayOfWeek + j) % 7).Where(d => (Days >> d & 1) != 0).Select(d => a[d])) + (night ? " nights" : "");
+        string time = From != To ? Config.Short(From) + " to " + Config.Short(To) : Days == 127 || From == 0 ? "all day" : "24 hours from " + Config.Short(From);
+        return days + ", " + time + ": " + (Idle > 0 ? "after " + Idle + " min away, " : "") + (Does ? Effect(true, true) : "does nothing yet");
+    }
 
     public string Effect(bool bright, bool light)
     {
         var s = new List<string>();
-        if (bright && Bright >= 0) s.Add("brightness " + Bright + "%");
-        if (light && Light >= 0) s.Add(Light == 0 ? "night light off" : "night light " + Light + "%");
-        return s.Count == 0 ? "changes nothing" : string.Join(", ", s);
+        // No-break spaces, so a line never ends between the words and their value.
+        if (bright && Bright >= 0) s.Add("brightness\u00a0" + Bright + "%");
+        if (light && Light >= 0) s.Add(Light == 0 ? "night\u00a0light\u00a0off" : "night\u00a0light\u00a0" + Light + "%");
+        return s.Count == 0 ? "changes nothing" : string.Join(" and ", s);
     }
 
     public Rule Copy() { return (Rule)MemberwiseClone(); }
@@ -447,6 +459,12 @@ class Config
     }
 
     public static string TimeText(int minute) { return DateTime.Today.AddMinutes(minute).ToString("t"); }
+    // "11 PM" on the hour where the clock has AM and PM, else as TimeText.
+    public static string Short(int minute)
+    {
+        var s = TimeText(minute);
+        return minute % 60 == 0 && CultureInfo.CurrentCulture.DateTimeFormat.ShortTimePattern.Contains("t") ? s.Replace(":00", "") : s;
+    }
     // "11:00 AM", with the day when it is a day or more away.
     public static string When(DateTime t, DateTime now) { return (t - now >= TimeSpan.FromHours(24) ? t.ToString("ddd") + " " : "") + t.ToString("t"); }
     public static int Clamp(int v, int lo, int hi) { return Math.Max(lo, Math.Min(hi, v)); }
@@ -592,7 +610,7 @@ class Engine
             var idle = Cfg.Rules.Where(r => r.On && r.Does && r.Idle > 0 && r.Covers(now)).Reverse().OrderBy(r => r.Idle).FirstOrDefault();
             if (idle != null)
             {
-                var w = (idle.Name != "" ? idle.Name + " ready: " : "Idle rule ready: ") + idle.Effect(true, true) + " after " + idle.Idle + " min idle";
+                var w = (idle.Name != "" ? idle.Name + ": " : "Ready: ") + idle.Effect(true, true) + " once you're away " + idle.Idle + " min";
                 return char.ToUpper(w[0]) + w.Substring(1);
             }
             var next = Cfg.Rules.Where(r => r.On && r.Does).Select(r => r.Next(now)).DefaultIfEmpty(DateTime.MaxValue).Min();
@@ -606,8 +624,8 @@ class Engine
     static string Part(Rule r, bool bright, bool light, DateTime now)
     {
         var until = Until(r, now);
-        string s = (r.Name != "" ? r.Name + ": " : r.Idle > 0 ? "Idle: " : "") + r.Effect(bright, light)
-            + (r.Idle > 0 ? " until you move the mouse" : until == DateTime.MaxValue ? "" : " until " + Config.When(until, now));
+        string s = (r.Name != "" ? r.Name + ": " : r.Idle > 0 ? "Away: " : "") + r.Effect(bright, light)
+            + (r.Idle > 0 ? " until you're back" : until == DateTime.MaxValue ? "" : " until " + Config.When(until, now));
         return char.ToUpper(s[0]) + s.Substring(1);
     }
 
@@ -619,7 +637,7 @@ class Engine
         var r = forLight ? LightRule : BrightRule;
         if (r == null) return "";
         var until = Until(r, now);
-        return r.Idle > 0 ? "idle" : until == DateTime.MaxValue ? "" : "until " + Config.When(until, now);
+        return r.Idle > 0 ? "away" : until == DateTime.MaxValue ? "" : "until " + Config.When(until, now);
     }
 }
 
@@ -997,7 +1015,8 @@ class Wheel
 static class Look
 {
     public static readonly Color Back = Color.FromArgb(28, 27, 26), Field = Color.FromArgb(46, 44, 42), Edge = Color.FromArgb(92, 88, 84),
-        Ink = Color.FromArgb(242, 238, 232), Soft = Color.FromArgb(176, 169, 160), Foot = Color.FromArgb(20, 19, 18), Warm = Color.FromArgb(255, 164, 72);
+        Ink = Color.FromArgb(242, 238, 232), Soft = Color.FromArgb(176, 169, 160), Foot = Color.FromArgb(20, 19, 18), Warm = Color.FromArgb(255, 164, 72),
+        Open = Color.FromArgb(38, 36, 34), Dim = Color.FromArgb(140, 134, 126), Red = Color.FromArgb(255, 130, 112);
     public static readonly Font Text = new Font("Segoe UI", 10f), Head = new Font("Segoe UI Semibold", 10f), Big = new Font("Segoe UI Semibold", 15f);
 }
 
@@ -1131,7 +1150,88 @@ class RoundButton : Button
             using (var b = new SolidBrush(on ? Look.Warm : over ? Look.Edge : Look.Field)) g.FillPath(b, p);
             if (Focused && ShowFocusCues) using (var pen = new Pen(on ? Look.Ink : Look.Warm, 2)) g.DrawPath(pen, p);
         }
-        TextRenderer.DrawText(g, Text, Font, ClientRectangle, on ? Look.Back : Look.Ink, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        TextRenderer.DrawText(g, Text, Font, ClientRectangle, on ? Look.Back : Enabled ? ForeColor : Look.Edge, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+    }
+}
+
+// An on/off switch, with its words to the right when it has any.
+class Switch : CheckBox
+{
+    public Switch() { SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(BackColor);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        int h = Height - 4, w = h * 9 / 5, d = h - 6, x = Checked ? w + 2 - 3 - d : 5;
+        using (var p = new GraphicsPath())
+        {
+            p.AddArc(2, 2, h, h, 90, 180); p.AddArc(w + 2 - h, 2, h, h, 270, 180); p.CloseFigure();
+            using (var b = new SolidBrush(Checked ? Look.Warm : Look.Field)) g.FillPath(b, p);
+            using (var pen = new Pen(Focused && ShowFocusCues ? Look.Ink : Checked ? Look.Warm : Look.Edge, Focused && ShowFocusCues ? 2 : 1)) g.DrawPath(pen, p);
+        }
+        using (var b = new SolidBrush(Checked ? Look.Back : Look.Soft)) g.FillEllipse(b, x, 5, d, d);
+        if (Text != "") TextRenderer.DrawText(g, Text, Font, new Rectangle(w + 12, 0, Width - w - 12, Height), ForeColor, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+    }
+}
+
+// One rule in the list: its label, what it does in words, and what it is doing now. Click it to open its settings.
+class RuleRow : Button
+{
+    public string Head = "", Line = "", Now = "";
+    public bool Open, On = true, Lit;      // Lit: deciding something now
+    bool over;
+    readonly float k;
+
+    public RuleRow(float k) { this.k = k; Cursor = Cursors.Hand; SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true); }
+
+    class Acc : ButtonBaseAccessibleObject
+    {
+        readonly RuleRow r;
+        public Acc(RuleRow r) : base(r) { this.r = r; }
+        public override AccessibleStates State { get { return base.State | (r.Open ? AccessibleStates.Expanded : AccessibleStates.Collapsed); } }
+    }
+    protected override AccessibleObject CreateAccessibilityInstance() { return new Acc(this); }
+    protected override void OnMouseEnter(EventArgs e) { over = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { over = false; Invalidate(); base.OnMouseLeave(e); }
+
+    public void Set(string head, string line, string now, bool on, bool lit)
+    {
+        if (head == Head && line == Line && now == Now && on == On && lit == Lit) return;
+        Head = head; Line = line; Now = now; On = on; Lit = lit;
+        Invalidate();
+    }
+
+    // The height the words need.
+    public int Fit() { return Lay(null); }
+
+    int Lay(Graphics g)
+    {
+        int x = (int)(70 * k), w = Width - x - (int)(64 * k), y = (int)(10 * k);
+        Color ink = On ? Look.Ink : Look.Soft, soft = On ? Look.Soft : Look.Dim;
+        if (Head != "") y = Part(g, Head, Look.Head, ink, x, y, w, false);
+        y = Part(g, Line, Head != "" ? Look.Text : Look.Head, Head != "" ? soft : ink, x, y, w, true);
+        y = Part(g, Now, Look.Text, Lit && On ? Look.Warm : soft, x, y + (int)(2 * k), w, false);
+        return y + (int)(10 * k);
+    }
+
+    static int Part(Graphics g, string s, Font f, Color c, int x, int y, int w, bool wrap)
+    {
+        var fl = TextFormatFlags.NoPrefix | (wrap ? TextFormatFlags.WordBreak : TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+        int h = wrap ? TextRenderer.MeasureText(s, f, new Size(w, 9999), fl).Height : f.Height;
+        if (g != null) TextRenderer.DrawText(g, s, f, new Rectangle(x, y, w, h), c, fl);
+        return y + h;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(BackColor);
+        Lay(g);
+        TextRenderer.DrawText(g, Open ? "Done" : "Edit", Look.Text, new Rectangle(Width - (int)(64 * k), (int)(10 * k), (int)(50 * k), Look.Head.Height),
+            over || Focused ? Look.Ink : Look.Soft, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        if (Focused && ShowFocusCues) using (var p = new Pen(Look.Warm, 2)) g.DrawRectangle(p, 1, 1, Width - 3, Height - 3);
     }
 }
 
@@ -1154,13 +1254,13 @@ class Flyout : Form
         Text = "Twinkle Night"; Icon = app.Star; Font = Look.Text; BackColor = Look.Back; ForeColor = Look.Ink;
         FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.Manual; ShowInTaskbar = false; TopMost = true;
         ClientSize = S(340, 208);
-        bright = Row("Brightness", 14, out brightText, out brightNote, app.SetBrightness);
-        light = Row("Night light", 80, out lightText, out lightNote, v => { moved = Environment.TickCount; app.SetLight(v); });
+        bright = Row("Brightness", 14, "0%", out brightText, out brightNote, app.SetBrightness);
+        light = Row("Night light", 80, "Off", out lightText, out lightNote, v => { moved = Environment.TickCount; app.SetLight(v); });
         var foot = new Panel { BackColor = Look.Foot, Location = P(0, 150), Size = S(340, 58) };
         Controls.Add(foot);
         bed = new RoundButton { Text = "Bed mode", Location = P(14, 12), Size = S(152, 34) };
         bed.Click += (o, e) => { if (!app.Engine.Bed) Away(); app.ToggleBed(); };
-        var more = new RoundButton { Text = "More settings", Location = P(174, 12), Size = S(152, 34) };
+        var more = new RoundButton { Text = "Rules", Location = P(174, 12), Size = S(152, 34) };
         more.Click += (o, e) => { Away(); app.Open(); };
         foot.Controls.Add(bed); foot.Controls.Add(more);
         var tip = new ToolTip();
@@ -1187,14 +1287,14 @@ class Flyout : Form
         return true;
     }
 
-    Slider Row(string name, int y, out Label text, out Label note, Action<int> set)
+    Slider Row(string name, int y, string zero, out Label text, out Label note, Action<int> set)
     {
         var title = new Label { Text = name, Location = P(16, y), AutoSize = true };
         Controls.Add(title);
         var n = new Label { ForeColor = Look.Soft, Location = new Point(title.Right + (int)(4 * k), title.Top), AutoSize = true };
         var t = new Label { Font = Look.Big, Location = P(262, y + 22), Size = S(66, 32), TextAlign = ContentAlignment.MiddleRight };
         var s = new Slider(name, 0) { Location = P(11, y + 24), Size = S(250, 30) };
-        s.Changed += () => { t.Text = s.Value + "%"; if (!showing) set(s.Value); };
+        s.Changed += () => { t.Text = s.Value == 0 ? zero : s.Value + "%"; if (!showing) set(s.Value); };
         Controls.Add(n); Controls.Add(t); Controls.Add(s);
         text = t; note = n;
         return s;
@@ -1211,7 +1311,7 @@ class Flyout : Form
         brightNote.Text = v == -1 ? "no screen answers" : app.Engine.Note(false, DateTime.Now);
         if (!light.Capture && Environment.TickCount - moved > 1000)
             try { light.Value = NightLight.Strength(); } catch (Exception) { }
-        lightText.Text = light.Value + "%";
+        lightText.Text = light.Value == 0 ? "Off" : light.Value + "%";
         lightNote.Text = app.Engine.Note(true, DateTime.Now);
         bed.On = app.Engine.Bed;
         showing = false;
@@ -1277,9 +1377,20 @@ class SettingsWindow : Form
 {
     readonly App app;
     Label status;
-    readonly Panel body = new Panel { AutoScroll = true };
+    RoundButton pause;
+    readonly Label saved;
+    readonly RoundButton undo;
+    readonly Panel body = new Panel { AutoScroll = true }, foot = new Panel { BackColor = Look.Foot };
     readonly HashSet<Rule> picking = new HashSet<Rule>();   // rules that show a button per day
+    readonly Dictionary<Rule, RuleRow> rows = new Dictionary<Rule, RuleRow>();
+    readonly System.Windows.Forms.Timer calm = new System.Windows.Forms.Timer { Interval = 2000 };   // how long "Saved" shows
+    readonly ToolTip tips = new ToolTip();
+    Control into;               // where the helpers put what they make: the list, or the open rule's settings
+    Rule open, gone;            // the rule whose settings show; the one just deleted, for Undo
+    int goneAt;
     readonly float k;
+    const int Lane = 30;        // the height of one line of settings
+    const string Quiet = "Changes save as you make them.";
 
     public SettingsWindow(App app)
     {
@@ -1288,9 +1399,18 @@ class SettingsWindow : Form
         Text = "Twinkle Night"; Icon = app.Star; Font = Look.Text; BackColor = Look.Back; ForeColor = Look.Ink;
         FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; MinimizeBox = false; StartPosition = FormStartPosition.CenterScreen;
         body.HandleCreated += (o, e) => Native.SetWindowTheme(body.Handle, "DarkMode_Explorer", null);   // a dark scroll bar
-        Controls.Add(body);
+        Controls.Add(body); Controls.Add(foot);
+        foot.Size = S(458, 48);
+        into = foot;
+        var login = Add(new Switch { Text = "Start with Windows", AccessibleName = "Start with Windows", Checked = App.AtLogin, Size = S(200, 26) }, 22, 9);
+        login.CheckedChanged += (o, e) => App.AtLogin = login.Checked;
+        saved = Add(new Label { Text = Quiet, ForeColor = Look.Soft, TextAlign = ContentAlignment.MiddleRight, UseMnemonic = false, Size = S(222, Lane), Anchor = AnchorStyles.Top | AnchorStyles.Right }, 222, 9);
+        undo = Add(new RoundButton { Text = "Undo", AccessibleName = "Undo delete", Size = S(64, 28), Visible = false, Anchor = AnchorStyles.Top | AnchorStyles.Right }, 380, 9);
+        undo.Click += (o, e) => Undo();
+        calm.Tick += (o, e) => { calm.Stop(); Note(null); };
         Build();
         FormClosing += (o, e) => ActiveControl = null;   // a time still being typed counts
+        FormClosed += (o, e) => { calm.Dispose(); tips.Dispose(); };
     }
 
     Point P(int x, int y) { return new Point((int)(x * k), (int)(y * k)); }
@@ -1303,62 +1423,149 @@ class SettingsWindow : Form
         Native.DwmSetWindowAttribute(Handle, 20, ref on, 4);   // dark title bar
     }
 
-    public void ShowStatus(string s) { if (status.Text != s) status.Text = s; }
-
-    TextBox Box(string name, string text, int x, int y, int w)
+    // Escape closes the open rule.
+    protected override bool ProcessCmdKey(ref Message m, Keys key)
     {
-        var t = new TextBox { Text = text, AccessibleName = name, Location = P(x, y), Width = (int)(w * k), BackColor = Look.Field, ForeColor = Look.Ink, BorderStyle = BorderStyle.FixedSingle, TextAlign = HorizontalAlignment.Center };
-        t.KeyDown += (o, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; SelectNextControl(t, true, true, true, true); } };
-        body.Controls.Add(t);
-        return t;
+        var box = ActiveControl as ComboBox;
+        if (key != Keys.Escape || open == null || (box != null && box.DroppedDown)) return base.ProcessCmdKey(ref m, key);
+        var r = open;
+        open = null;
+        Rebuild(r, "row");
+        return true;
     }
 
-    Button Flat(string text, string name, int x, int y, int w)
+    // Each tick: what is happening now, in the line at the top and in every row.
+    public void ShowStatus(string s)
     {
-        var b = new Button { Text = text, AccessibleName = name, Location = P(x, y), Size = S(w, 28), FlatStyle = FlatStyle.Flat, ForeColor = Look.Soft };
-        b.FlatAppearance.BorderSize = 0; b.FlatAppearance.MouseOverBackColor = Look.Field; b.FlatAppearance.MouseDownBackColor = Look.Edge;
-        body.Controls.Add(b);
-        return b;
+        if (status.Text != s) status.Text = s;
+        var now = DateTime.Now;
+        var e = app.Engine;
+        string p = e.IsPaused(now) ? "Resume rules" : "Pause until " + Config.When(e.PauseEnd(now), now);
+        if (pause.Text != p) { pause.Text = p; pause.AccessibleName = p; }
+        var rules = e.Cfg.Rules;
+        RuleRow row;
+        for (int i = 0; i < rules.Count; i++) if (rows.TryGetValue(rules[i], out row)) { Fill(row, rules[i], i); Refit(row); }
     }
 
-    CheckBox Check(string text, bool on, int x, int y, Action<bool> set)
+    // After a save: null when it went through.
+    public void Saved(string error)
     {
-        var c = new CheckBox { Text = text, Checked = on, Location = P(x, y), AutoSize = true };
-        c.CheckedChanged += (o, e) => set(c.Checked);
-        body.Controls.Add(c);
+        if (error == null) { calm.Stop(); calm.Start(); }
+        Note(error);
+    }
+
+    void Note(string error)
+    {
+        undo.Visible = gone != null;
+        saved.Width = (int)((gone != null ? 152 : 222) * k);
+        saved.ForeColor = error != null ? Look.Red : Look.Soft;
+        saved.Text = error ?? (gone != null ? "Rule deleted." : calm.Enabled ? "Saved" : Quiet);
+    }
+
+    // A change from this window. Undo only reaches back over the last one.
+    void Edited() { gone = null; app.Changed(); }
+
+    void Undo()
+    {
+        var c = app.Engine.Cfg;
+        if (gone == null) return;
+        var r = gone;
+        c.Rules.Insert(Math.Min(goneAt, c.Rules.Count), r);
+        open = r;
+        Edited(); Note(null);
+        Rebuild(r, "row");
+    }
+
+    // What the rule is doing now, for the third line of its row. lit: it decides something now.
+    string Now(Rule r, out bool lit)
+    {
+        var e = app.Engine;
+        var now = DateTime.Now;
+        lit = false;
+        if (!r.On) return "Off";
+        if (!r.Does) return "Pick a brightness or night light for it";
+        if (r.Days == 0) return "Never runs: no days picked";
+        if (e.IsPaused(now)) return "Rules paused until " + Config.When(e.Paused, now);
+        if (e.Bed && r.Covers(now)) return "Bed mode wins right now";
+        bool l = e.LightRule == r, b = e.BrightRule == r;
+        if (l || b)
+        {
+            lit = true;
+            var until = Engine.Until(r, now);
+            return "On now" + ((l || r.Light < 0) && (b || r.Bright < 0) ? "" : l ? " for night light" : " for brightness")
+                + (r.Idle > 0 ? " until you're back" : until == DateTime.MaxValue ? "" : " until " + Config.When(until, now));
+        }
+        if (r.Covers(now))
+        {
+            // The rule that has what this one would set. One that waits for you to be away only loses to another such rule.
+            var w = (r.Light >= 0 ? e.LightRule : null) ?? (r.Bright >= 0 ? e.BrightRule : null);
+            if (r.Idle > 0 && (w == null || w.Idle == 0)) return "Ready: starts once you're away " + r.Idle + " min";
+            int at = e.Cfg.Rules.IndexOf(w);
+            return at < 0 ? "Another rule wins right now" : "Rule " + (at + 1) + (w.Name != "" ? " (" + w.Name + ")" : "") + " wins right now";
+        }
+        return "Next at " + Config.When(r.Next(now), now);
+    }
+
+    void Fill(RuleRow row, Rule r, int i)
+    {
+        bool lit;
+        string now = Now(r, out lit), line = r.Sentence();
+        row.Set(r.Name, line, now, r.On, lit);
+        row.AccessibleName = "Rule " + (i + 1) + ": " + (r.Name != "" ? r.Name + ". " : "") + line + ". " + now;
+    }
+
+    // Puts c at x, y in the current place, centered in its line.
+    T Add<T>(T c, int x, int y) where T : Control
+    {
+        into.Controls.Add(c);
+        c.Location = new Point((int)(x * k), (int)(y * k) + Math.Max(0, ((int)(Lane * k) - c.Height) / 2));
         return c;
     }
 
-    ComboBox Pick(string name, string[] items, int index, int x, int y, int w, Action<int> set)
+    TextBox Box(string name, string id, string text, int x, int y, int w)
     {
-        var b = new Choice { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Look.Field, ForeColor = Look.Ink, AccessibleName = name, Location = P(x, y), Width = (int)(w * k) };
+        var t = Add(new TextBox { Text = text, Name = id, AccessibleName = name, Width = (int)(w * k), BackColor = Look.Field, ForeColor = Look.Ink, BorderStyle = BorderStyle.FixedSingle }, x, y);
+        int m = (int)(4 * k);
+        EventHandler pad = (o, e) => Native.SendMessage(t.Handle, 0xD3, (IntPtr)3, (IntPtr)(m | m << 16));   // room on the left, as in the lists
+        t.HandleCreated += pad;
+        if (t.IsHandleCreated) pad(null, null);
+        t.KeyDown += (o, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; SelectNextControl(t, true, true, true, true); } };
+        return t;
+    }
+
+    ComboBox Pick(string name, string id, string[] items, int index, int x, int y, Action<int> set)
+    {
+        var b = Add(new Choice { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Look.Field, ForeColor = Look.Ink, Name = id, AccessibleName = name, Width = (int)(148 * k) }, x, y);
         b.Items.AddRange(items);
         b.SelectedIndex = index;
         b.SelectedIndexChanged += (o, e) => set(b.SelectedIndex);
-        body.Controls.Add(b);
         return b;
     }
 
     // The wheel scrolls the window here, not the slider.
-    Slider Level(string name, int value, int min, int x, int y, out Label text, Action<int> set)
+    Slider Level(string name, string id, int value, int min, int x, int y, out Label text, Action<int> set)
     {
-        var s = new Slider(name, value) { Min = min, Wheel = false, Location = P(x, y), Size = S(124, 28) };
-        var l = new Label { Text = value + "%", Location = P(x + 124, y), Size = S(48, 28), TextAlign = ContentAlignment.MiddleRight };
+        var s = Add(new Slider(name, value) { Min = min, Wheel = false, Name = id, Size = S(116, 28) }, x, y);
+        var l = Add(new Label { Text = value + "%", Size = S(46, 28), TextAlign = ContentAlignment.MiddleRight }, x + 116, y);
         s.Changed += () => { l.Text = s.Value + "%"; set(s.Value); };
-        body.Controls.Add(s); body.Controls.Add(l);
         text = l;
         return s;
     }
 
-    Label Words(string text, int x, int y, int w)
-    {
-        var l = new Label { Text = text, Location = P(x, y), Size = S(w, 28), TextAlign = ContentAlignment.MiddleLeft };
-        body.Controls.Add(l);
-        return l;
-    }
+    Label Words(string text, int x, int y) { return Add(new Label { Text = text, AutoSize = true, UseMnemonic = false }, x, y); }
 
-    static T Tagged<T>(T x, Rule r, string what) where T : Control { x.Tag = r; x.Name = what; return x; }
-    void Line(int y) { body.Controls.Add(new Label { BackColor = Look.Field, Location = P(24, y), Size = S(390, 1) }); }
+    RoundButton Act(string text, string name, string id, int x, int y, int w) { return Add(new RoundButton { Text = text, AccessibleName = name, Name = id, Size = S(w, 28) }, x, y); }
+
+    void Line(int y) { body.Controls.Add(new Label { BackColor = Look.Field, Location = P(10, y), Size = S(438, 1) }); }
+
+    static IEnumerable<Control> All(Control c)
+    {
+        foreach (Control x in c.Controls)
+        {
+            yield return x;
+            foreach (var y in All(x)) yield return y;
+        }
+    }
 
     // After a change to the list. Focus goes back to the same place in the rule, or to "Add a rule".
     void Rebuild(Rule focus, string what)
@@ -1366,12 +1573,41 @@ class SettingsWindow : Form
         BeginInvoke((Action)(() =>
         {
             Build();
-            var all = body.Controls.Cast<Control>().ToList();
-            var f = all.FirstOrDefault(x => focus != null && x.Tag == focus && x.Name == what && x.Visible)
-                ?? all.FirstOrDefault(x => focus != null && x.Tag == focus && x.Name == "title")
+            var all = All(body).ToList();
+            var f = all.FirstOrDefault(x => focus != null && x.Tag == focus && x.Name == what && x.Visible && x.Enabled)
+                ?? all.FirstOrDefault(x => focus != null && x.Tag == focus && x.Name == "row")
                 ?? all.FirstOrDefault(x => x.Name == "add");
+            var ed = all.FirstOrDefault(x => x.Name == "editor");
+            if (ed != null) body.ScrollControlIntoView(ed);
             if (f != null) { f.Focus(); body.ScrollControlIntoView(f); }
         }));
+    }
+
+    // A row's words need more or less room: it grows or shrinks where it is and what is under it moves. Nothing is
+    // made again, so it can run on every key and under a slider being dragged.
+    void Refit(RuleRow row)
+    {
+        int d = row.Fit() - row.Height, bottom = row.Bottom;
+        if (d == 0 || row.IsDisposed || row.Parent != body) return;
+        body.SuspendLayout();
+        row.Height += d;
+        foreach (Control x in body.Controls) if (x != row && x.Top >= bottom) x.Top += d;
+        Room(body.AutoScrollMinSize.Height + d);
+        body.ResumeLayout();
+    }
+
+    // Sizes the window to a list h pixels tall. Taller than most of the screen: the list scrolls, the line at the
+    // bottom stays.
+    void Room(int h)
+    {
+        int w = (int)(458 * k), fh = foot.Height, max = Screen.FromControl(this).WorkingArea.Height * 9 / 10 - (Height - ClientSize.Height) - fh;
+        bool tall = h > max;
+        body.AutoScrollMinSize = new Size(0, h);
+        ClientSize = new Size(w + (tall ? SystemInformation.VerticalScrollBarWidth : 0), (tall ? max : h) + fh);
+        body.Size = new Size(ClientSize.Width, ClientSize.Height - fh);
+        foot.Bounds = new Rectangle(0, body.Height, ClientSize.Width, fh);
+        var area = Screen.FromControl(this).WorkingArea;
+        if (Visible && Bottom > area.Bottom) Top = Math.Max(area.Top, area.Bottom - Height);
     }
 
     void Shift(int from, int to)
@@ -1379,8 +1615,8 @@ class SettingsWindow : Form
         var c = app.Engine.Cfg;
         var r = c.Rules[from];
         c.Rules[from] = c.Rules[to]; c.Rules[to] = r;
-        app.Changed();
-        Rebuild(r, to < from ? (to > 0 ? "up" : "down") : (to < c.Rules.Count - 1 ? "down" : "up"));
+        Edited();
+        Rebuild(r, to < from ? "up" : "down");
     }
 
     void Build()
@@ -1390,111 +1626,117 @@ class SettingsWindow : Form
         body.SuspendLayout();
         body.AutoScrollPosition = Point.Empty;      // new controls are placed from the top
         foreach (Control old in body.Controls.Cast<Control>().ToArray()) old.Dispose();
-        int y = 16;
-        body.Controls.Add(new Label { Text = "Rules", Font = Look.Big, Location = P(20, y), AutoSize = true });
-        y += 32;
-        status = new Label { Text = app.Status(), ForeColor = Look.Soft, Location = P(22, y), Size = S(392, 38) };
+        rows.Clear();
+        if (!c.Rules.Contains(open)) open = null;
+        into = body;
+        Add(new Label { Text = "Rules", Font = Look.Big, AutoSize = true }, 22, 14);
+        pause = Act("", "", "pause", 272, 14, 176);
+        pause.Height = (int)(30 * k);
+        pause.Click += (o, e) => { var now = DateTime.Now; app.Pause(app.Engine.IsPaused(now) ? DateTime.MinValue : app.Engine.PauseEnd(now)); };
+        tips.SetToolTip(pause, "Night light goes off and brightness comes back until then. Bed mode still works.");
+        status = new Label { ForeColor = Look.Soft, Location = P(24, 52), Size = S(420, 40), UseMnemonic = false };
         body.Controls.Add(status);
-        y += 40;
-        body.Controls.Add(new Label { Text = "When rules overlap, an idle rule beats an always rule, and the lower one in the list wins. Where a rule leaves something as is, the rule above it decides it.", ForeColor = Look.Soft, Location = P(22, y), Size = S(392, 58) });
-        y += 66;
-        for (int i = 0; i < c.Rules.Count; i++) { Line(y); y = Block(c, i, y + 12) + 8; }
+        body.Controls.Add(new Label { Text = "Where rules overlap, the lower one in the list wins, and a rule that waits for you to be away beats one that doesn't.", ForeColor = Look.Soft, Location = P(24, 98), Size = S(420, 40) });
+        int y = 150;
+        for (int i = 0; i < c.Rules.Count; i++) y = Block(c, i, y);
         Line(y);
-        var add = Flat("Add a rule", "Add a rule", 18, y + 10, 96);
-        add.Name = "add";
-        add.Click += (o, e) => { var r = new Rule { From = 21 * 60, To = 7 * 60 }; c.Rules.Add(r); app.Changed(); Rebuild(r, "title"); };
+        var add = Act("Add a rule", "Add a rule", "add", 24, y + 14, 120);
+        add.Click += (o, e) =>
+        {
+            var r = new Rule { From = 21 * 60, To = 7 * 60 };     // does nothing until you pick, and its row says so
+            c.Rules.Add(r);
+            open = r;
+            Edited(); Rebuild(r, "from");
+        };
+        y += 60;
+        body.Controls.Add(new Label { Text = "Click the tray icon for brightness and night light. Double-click it for bed mode: brightness 0 and night light 100%, above every rule.", ForeColor = Look.Soft, Location = P(24, y), Size = S(420, 40) });
         y += 52;
-        Line(y);
-        y += 16;
-        Check("Start with Windows", App.AtLogin, 24, y, v => App.AtLogin = v);
-        y += 36;
-        body.Controls.Add(new Label { Text = "Click the tray icon for brightness. Double-click it for bed mode: brightness 0 and night light 100%, above every rule. Right-click it to pause the rules.", ForeColor = Look.Soft, Location = P(22, y), Size = S(392, 58) });
-        y += 70;
-        // Taller than most of the screen: it scrolls.
-        int w = (int)(438 * k), h = (int)(y * k), max = Screen.FromControl(this).WorkingArea.Height * 9 / 10 - (Height - ClientSize.Height);
-        bool tall = h > max;
-        body.AutoScrollMinSize = new Size(0, h);
-        ClientSize = new Size(w + (tall ? SystemInformation.VerticalScrollBarWidth : 0), tall ? max : h);
-        body.Size = ClientSize;
+        ShowStatus(app.Status());
+        Room((int)(y * k));
         body.ResumeLayout();
         body.AutoScrollPosition = new Point(-at.X, -at.Y);
-        var area = Screen.FromControl(this).WorkingArea;
-        if (Visible && Bottom > area.Bottom) Top = Math.Max(area.Top, area.Bottom - Height);
     }
 
-    // One rule: a switch with its name, then its times and days, when, brightness, night light and name.
+    // One rule: its switch and row, and when it is the open one, its settings under it.
     int Block(Config c, int i, int y)
     {
         var r = c.Rules[i];
+        bool shut = r != open;
         string n = "Rule " + (i + 1), lower = "rule " + (i + 1);
-        var on = Tagged(new CheckBox { Checked = r.On, Font = Look.Head, Location = P(24, y + 1), Size = S(234, 28), AutoEllipsis = true, UseMnemonic = false }, r, "title");
-        Action named = () => { on.Text = r.Title(); on.AccessibleName = n + ": " + r.Title(); };
-        Action changed = () => { named(); app.Changed(); };
-        named();
-        on.CheckedChanged += (o, e) => { r.On = on.Checked; app.Changed(); };
-        body.Controls.Add(on);
-        Tagged(Flat("Copy", "Copy " + lower, 262, y, 56), r, "copy").Click += (o, e) =>
-        {
-            var x = r.Copy();
-            c.Rules.Insert(i + 1, x);
-            if (picking.Contains(r)) picking.Add(x);
-            app.Changed(); Rebuild(x, "title");
-        };
-        var up = Tagged(Flat("\u2191", "Move " + lower + " up", 322, y, 30), r, "up");
-        up.Visible = i > 0;
-        up.Click += (o, e) => Shift(i, i - 1);
-        var down = Tagged(Flat("\u2193", "Move " + lower + " down", 354, y, 30), r, "down");
-        down.Visible = i < c.Rules.Count - 1;
-        down.Click += (o, e) => Shift(i, i + 1);
-        Tagged(Flat("\u00D7", "Remove " + lower, 386, y, 30), r, "remove").Click += (o, e) =>
-        {
-            c.Rules.RemoveAt(i); picking.Remove(r); app.Changed();
-            Rebuild(i < c.Rules.Count ? c.Rules[i] : null, "title");
-        };
-        y += 36;
+        Line(y);
+        var row = new RuleRow(k) { Tag = r, Name = "row", Open = !shut, BackColor = shut ? Look.Back : Look.Open, Location = P(10, y + 1), Width = (int)(438 * k) };
+        var on = new Switch { Tag = r, Name = "on", AccessibleName = "Use " + lower, Checked = r.On, BackColor = row.BackColor, Size = S(42, 24) };
+        rows[r] = row;
+        Fill(row, r, i);
+        row.Height = row.Fit();
+        on.Location = new Point((int)(14 * k), (int)(10 * k) + (Look.Head.Height - on.Height) / 2);
+        row.Controls.Add(on);       // the switch sits on the row, next after it with Tab
+        body.Controls.Add(row);
+        Action named = () => { Fill(row, r, c.Rules.IndexOf(r)); Refit(row); };     // the words changed
+        Action changed = () => { named(); Edited(); };
+        on.CheckedChanged += (o, e) => { r.On = on.Checked; changed(); };
+        row.Click += (o, e) => { open = shut ? r : null; Rebuild(r, "row"); };
+        y += 1 + (int)Math.Ceiling(row.Height / k);
+        if (shut) return y;
 
-        Words("From", 42, y, 44);
-        var from = Box(n + " from", Config.TimeText(r.From), 86, y + 1, 84);
-        Words("to", 176, y, 24);
-        var to = Box(n + " to", Config.TimeText(r.To), 202, y + 1, 84);
-        from.Leave += (o, e) => { int m; if (Config.TryTime(from.Text, out m) && m != r.From) { r.From = m; changed(); } from.Text = Config.TimeText(r.From); };
-        to.Leave += (o, e) => { int m; if (Config.TryTime(to.Text, out m) && m != r.To) { r.To = m; changed(); } to.Text = Config.TimeText(r.To); };
+        var ed = new Panel { BackColor = Look.Open, Location = P(10, y), Width = (int)(438 * k), Name = "editor" };
+        body.Controls.Add(ed);
+        into = ed;
+        int ey = 2;
+        Words("From", 16, ey);
+        var from = Box(n + " from", "from", Config.TimeText(r.From), 104, ey, 96);
+        Words("to", 208, ey);
+        var to = Box(n + " to", "to", Config.TimeText(r.To), 232, ey, 96);
+        var note = Words("", 336, ey);
+        Action times = () =>
+        {
+            int m;
+            bool bad = !Config.TryTime(from.Text, out m) || !Config.TryTime(to.Text, out m);
+            note.ForeColor = bad ? Look.Red : Look.Soft;
+            note.Text = bad ? "Not a time" : r.From == r.To ? "all day" : r.To < r.From ? "next day" : "";
+        };
+        times();
+        from.Leave += (o, e) => { int m; if (Config.TryTime(from.Text, out m)) { from.Text = Config.TimeText(m); if (m != r.From) { r.From = m; changed(); } } times(); };
+        to.Leave += (o, e) => { int m; if (Config.TryTime(to.Text, out m)) { to.Text = Config.TimeText(m); if (m != r.To) { r.To = m; changed(); } } times(); };
+        ey += 34;
+
+        Words("Starts on", 16, ey);
         int pick = picking.Contains(r) ? 3 : Array.IndexOf(new[] { 127, 62, 65 }, r.Days);
         if (pick < 0) pick = 3;
         if (pick == 3) picking.Add(r);
-        Tagged(Pick(n + " days it starts on", new[] { "Every day", "Weekdays", "Weekends", "Pick days" }, pick, 296, y + 1, 118, v =>
+        Pick(n + " starts on", "days", new[] { "Every day", "Weekdays", "Weekends", "Pick days" }, pick, 104, ey, v =>
         {
             if (v == 3) { if (picking.Add(r)) Rebuild(r, "days"); return; }
             r.Days = new[] { 127, 62, 65 }[v];
             changed();
             if (picking.Remove(r)) Rebuild(r, "days");
-        }), r, "days");
-        y += 34;
+        });
         if (pick == 3)
         {
+            ey += 34;
             var f = CultureInfo.CurrentCulture.DateTimeFormat;
             for (int j = 0; j < 7; j++)
             {
                 int d = ((int)f.FirstDayOfWeek + j) % 7;
-                var b = new RoundButton { Text = f.AbbreviatedDayNames[d], AccessibleName = f.DayNames[d], On = (r.Days >> d & 1) != 0, Location = P(42 + j * 53, y + 2), Size = S(50, 28), Tag = r };
+                var b = Act(f.AbbreviatedDayNames[d], f.DayNames[d], "day" + d, 104 + j * 46, ey, 43);
+                b.On = (r.Days >> d & 1) != 0;
                 b.Click += (o, e) => { r.Days ^= 1 << d; b.On = !b.On; changed(); };
-                body.Controls.Add(b);
             }
-            y += 36;
         }
+        ey += 34;
 
-        Words("When", 42, y, 80);
+        Words("Waits for", 16, ey);
         TextBox min = null;
         Label minText = null;
-        Pick(n + " when", new[] { "Always", "When idle for" }, r.Idle > 0 ? 1 : 0, 124, y + 1, 140, v =>
+        Pick(n + " waits for", "wait", new[] { "Nothing", "You to be away for" }, r.Idle > 0 ? 1 : 0, 104, ey, v =>
         {
             int m;
             r.Idle = v == 0 ? 0 : int.TryParse(min.Text, out m) ? Config.Clamp(m, 1, 999) : 5;
             min.Visible = minText.Visible = v == 1;
             changed();
         });
-        min = Box(n + " idle minutes", (r.Idle > 0 ? r.Idle : 5).ToString(), 272, y + 1, 40);
-        minText = Words("min", 316, y, 40);
+        min = Box(n + " minutes away", "min", (r.Idle > 0 ? r.Idle : 5).ToString(), 262, ey, 44);
+        minText = Words("min", 310, ey);
         min.Visible = minText.Visible = r.Idle > 0;
         min.Leave += (o, e) =>
         {
@@ -1502,44 +1744,76 @@ class SettingsWindow : Form
             if (r.Idle > 0 && int.TryParse(min.Text, out m) && Config.Clamp(m, 1, 999) != r.Idle) { r.Idle = Config.Clamp(m, 1, 999); changed(); }
             min.Text = (r.Idle > 0 ? r.Idle : 5).ToString();
         };
-        y += 34;
+        tips.SetToolTip(min, "Away: no mouse, keyboard or controller. A full screen game or video doesn't count.");
+        ey += 34;
 
-        Words("Brightness", 42, y, 82);
+        Words("Brightness", 16, ey);
         Slider bs = null;
         Label bl = null;
-        Pick(n + " brightness", new[] { "Leave as is", "Set to" }, r.Bright >= 0 ? 1 : 0, 124, y + 1, 110, v =>
+        Pick(n + " brightness", "bright", new[] { "Don't change", "Set to" }, r.Bright >= 0 ? 1 : 0, 104, ey, v =>
         {
+            if (v == 1 && r.Bright < 0 && app.Brightness >= 0) bs.Value = app.Brightness;   // what shows now, so nothing jumps
             r.Bright = v == 0 ? -1 : bs.Value;
             bs.Visible = bl.Visible = v == 1;
             changed();
         });
-        bs = Level(n + " brightness level", r.Bright >= 0 ? r.Bright : 0, 0, 242, y, out bl, v => { r.Bright = v; changed(); });
+        bs = Level(n + " brightness level", "brightlevel", r.Bright >= 0 ? r.Bright : 50, 0, 262, ey, out bl, v => { r.Bright = v; changed(); });
         bs.Visible = bl.Visible = r.Bright >= 0;
-        y += 34;
+        ey += 34;
 
-        Words("Night light", 42, y, 82);
+        Words("Night light", 16, ey);
         Slider ls = null;
         Label ll = null;
-        Pick(n + " night light", new[] { "Leave as is", "Off", "Set to" }, r.Light < 0 ? 0 : r.Light == 0 ? 1 : 2, 124, y + 1, 110, v =>
+        Pick(n + " night light", "light", new[] { "Don't change", "Turn off", "Set to" }, r.Light < 0 ? 0 : r.Light == 0 ? 1 : 2, 104, ey, v =>
         {
             r.Light = v == 0 ? -1 : v == 1 ? 0 : ls.Value;
             ls.Visible = ll.Visible = v == 2;
             changed();
         });
-        ls = Level(n + " night light strength", r.Light > 0 ? r.Light : 50, 1, 242, y, out ll, v => { r.Light = v; changed(); });
+        ls = Level(n + " night light strength", "lightlevel", r.Light > 0 ? r.Light : 50, 1, 262, ey, out ll, v => { r.Light = v; changed(); });
         ls.Visible = ll.Visible = r.Light > 0;
-        y += 34;
+        ey += 34;
 
-        Words("Name", 42, y, 82);
-        var name = Box(n + " name", r.Name, 124, y + 1, 290);
-        name.TextAlign = HorizontalAlignment.Left;
-        name.Leave += (o, e) =>
+        Words("Label", 16, ey);
+        var name = Box(n + " label, optional", "name", r.Name, 104, ey, 320);
+        name.TextChanged += (o, e) =>
         {
             string x = name.Text.Replace("\r", "").Replace("\n", " ").Trim();
             if (x != r.Name) { r.Name = x; changed(); }
-            name.Text = r.Name;
         };
-        return y + 34;
+        name.Leave += (o, e) => name.Text = r.Name;
+        ey += 28;
+        Add(new Label { Text = "Optional. Shows in bold above the words in the list.", ForeColor = Look.Soft, AutoSize = true }, 104, ey - 7);
+        ey += 30;
+
+        var del = Act("Delete", "Delete " + lower, "delete", 16, ey, 84);
+        del.ForeColor = Look.Red;
+        del.Click += (o, e) =>
+        {
+            c.Rules.RemoveAt(i); picking.Remove(r); open = null;
+            Edited(); gone = r; goneAt = i; Note(null);
+            Rebuild(i < c.Rules.Count ? c.Rules[i] : null, "row");
+        };
+        Act("Duplicate", "Duplicate " + lower, "copy", 156, ey, 86).Click += (o, e) =>
+        {
+            var x = r.Copy();
+            c.Rules.Insert(i + 1, x);
+            if (picking.Contains(r)) picking.Add(x);
+            open = x;
+            Edited(); Rebuild(x, "row");
+        };
+        var up = Act("Move up", "Move " + lower + " up", "up", 248, ey, 78);
+        up.Enabled = i > 0;
+        up.Click += (o, e) => Shift(i, i - 1);
+        var down = Act("Move down", "Move " + lower + " down", "down", 332, ey, 92);
+        down.Enabled = i < c.Rules.Count - 1;
+        down.Click += (o, e) => Shift(i, i + 1);
+        ey += Lane + 12;
+
+        ed.Height = (int)(ey * k);
+        foreach (Control x in ed.Controls) x.Tag = r;
+        into = body;
+        return y + ey;
     }
 }
 
@@ -1589,7 +1863,7 @@ class App : ApplicationContext
             hour.Visible = night.Visible = !paused;
             resume.Visible = paused;
         };
-        menu.Items.Add("Settings", null, (o, e) => Open());
+        menu.Items.Add("Rules", null, (o, e) => Open());
         menu.Items.Add("Quit", null, (o, e) => Quit());
         tray = new NotifyIcon { Icon = new Icon(Assembly.GetExecutingAssembly().GetManifestResourceStream("icon.ico"), SystemInformation.SmallIconSize), ContextMenuStrip = menu, Visible = true };
         panel = new Flyout(this);
@@ -1605,7 +1879,7 @@ class App : ApplicationContext
         click.Tick += (o, e) => { click.Stop(); panel.Open(); };
         wheel = new Wheel(tray, ReadBrightness, turn => { if (Brightness >= 0) { SetBrightness(Config.Clamp(Brightness + 5 * turn, 0, 100)); tray.Text = "Brightness " + Brightness + "%"; Refill(); } });
         timer.Tick += (o, e) => Tick();
-        later.Tick += (o, e) => { later.Stop(); Save(); Tick(); };
+        later.Tick += (o, e) => { later.Stop(); var error = Save(); Tick(); if (window != null) window.Saved(error); };
         SystemEvents.SessionEnded += (o, e) => { LeaveBed(); if (!AtLogin) GiveBack(); };
         // Starting the app a second time opens this one's window.
         ThreadPool.RegisterWaitForSingleObject(show, (o, late) => ui.Post(x => Open(), null), null, -1, false);
@@ -1669,7 +1943,7 @@ class App : ApplicationContext
     void Bright(int v, bool top) { asked++; Brightness = v >= 0 ? v : -2; Screens.Want(v, top); }
 
     // Rules off until then, MinValue to resume. Night light goes off and brightness back, as with no rule. Bed mode stays.
-    void Pause(DateTime until) { Engine.Paused = until; Tick(); }
+    public void Pause(DateTime until) { Engine.Paused = until; Tick(); }
 
     void Tick()
     {
@@ -1695,9 +1969,10 @@ class App : ApplicationContext
 
     public void Changed() { later.Stop(); later.Start(); }
 
-    void Save()
+    // Null when it saved, else what went wrong.
+    string Save()
     {
-        try { Engine.Cfg.Save(); } catch (Exception e) { Engine.Error = "Could not save: " + e.Message; }
+        try { Engine.Cfg.Save(); return null; } catch (Exception e) { return Engine.Error = "Could not save: " + e.Message; }
     }
 
     public void Open()
@@ -1803,7 +2078,10 @@ static class Test
         var franco = Config.Parse(new[] { "at 11:00 0", "at 23:00 50", "idle 1", "idle-minutes 3", "idle-strength 100", "idle-only-when-on 1", "took-windows-schedule 1", "bed-light -1", "bed-slider -1", "idle-dark 1" });
         Is("old settings become rules", franco.Text(), "rule on 23:00-11:00 days=every when=always brightness=as-is light=50\r\nrule on 23:00-11:00 days=every when=idle-3min brightness=0 light=100\r\ntook-windows-schedule 1\r\nbed-light -1\r\nbed-slider -1\r\nrule-light 0\r\n");
         Is("and get saved in the new format", franco.Upgraded + " " + Config.Parse(lines(franco.Text())).Upgraded, "True False");
-        Is("a rule without a name says what it does", franco.Rules[1].Title(), "Idle 3 min: brightness 0%, night light 100%");
+        Is("a rule says what it does", franco.Rules[1].Sentence(), "Every night, " + Config.Short(23 * 60) + " to " + Config.Short(11 * 60) + ": after 3 min away, brightness\u00a00% and night\u00a0light\u00a0100%");
+        var da = CultureInfo.CurrentCulture.DateTimeFormat.AbbreviatedDayNames;
+        Is("weekdays over midnight are nights", Rule.Parse("rule on 22:00-08:00 days=weekdays when=always brightness=as-is light=50").Sentence(), da[1] + " to " + da[5] + " nights, " + Config.Short(22 * 60) + " to " + Config.Short(8 * 60) + ": night\u00a0light\u00a050%");
+        Is("all day, and a new rule that does nothing", Rule.Parse("rule on 00:00-00:00 days=every when=always brightness=as-is light=as-is").Sentence(), "Every day, all day: does nothing yet");
         var old = Config.Parse(new[] { "at 23:00 50", "at 02:00 70", "at 11:00 0", "idle 0", "idle-minutes 7", "idle-strength 0", "idle-only-when-on 0", "idle-dark 0" });
         Is("two night times, idle off, idle all day", string.Join(" | ", old.Rules.Select(x => x.Line())),
             "rule on 02:00-11:00 days=every when=always brightness=as-is light=70 | rule on 23:00-02:00 days=every when=always brightness=as-is light=50 | rule off 00:00-00:00 days=every when=idle-7min brightness=as-is light=off");
@@ -1816,7 +2094,7 @@ static class Test
             "rule on 25:00-07:00 days=every when=always", "junk", "took-windows-schedule 0", "bed-light 30", "bed-slider 45" });
         Is("rules come back exactly", Config.Parse(lines(rich.Text())).Text(), rich.Text());
         Is("a rule with a bad time is skipped", rich.Rules.Count, 3);
-        Is("names keep their spaces", rich.Rules[0].Name + "|" + rich.Rules[0].Title(), "Morning  coffee|Morning  coffee");
+        Is("names keep their spaces", rich.Rules[0].Name, "Morning  coffee");
         Is("days are read", rich.Rules[0].Days, 2 | 8 | 32);
         Is("the rest is kept", rich.TookSchedule + " " + rich.BedLight + " " + rich.BedSlider, "False 30 45");
         Is("old lines in a new file are left out", Config.Parse(new[] { "rule on 23:00-11:00 days=every when=always light=50", "at 12:00 20", "took-windows-schedule 0" }).Rules.Count, 1);
@@ -1849,10 +2127,10 @@ static class Test
         at("22:59", 0); Is("no rule before 11 PM: left alone", level + " " + writes, "0 0");
         at("22:59", 30); Is("idle in the evening changes nothing", level, 0);
         at("23:00", 0); Is("50% at 11 PM", level, 50);
-        Is("the status says until when", engine.Status(T("2026-12-15 23:00")), "Night light 50% until " + W("16 11:00", "15 23:00"));
+        Is("the status says until when", engine.Status(T("2026-12-15 23:00")), "Night\u00a0light\u00a050% until " + W("16 11:00", "15 23:00"));
         at("23:10", 4); Is("4 minutes is not idle", level, 50);
         at("23:11", 5); Is("100% after 5 idle minutes", level, 100);
-        Is("and the status says idle", engine.Status(T("2026-12-15 23:11")), "Idle: night light 100% until you move the mouse");
+        Is("and the status says idle", engine.Status(T("2026-12-15 23:11")), "Away: night\u00a0light\u00a0100% until you're back");
         at("23:12", 0); Is("back to 50% on input", level, 50);
         level = 70; at("23:30", 0); Is("a change by hand is kept", level, 70);
         at("23:40", 5); at("23:41", 0); Is("and comes back after idle", level, 70);
@@ -1898,14 +2176,14 @@ static class Test
         pt("16 08:00", 0); Is("night light off when the last rule ends", level, 0);
         pt("16 12:00", 10); Is("an all day idle rule works in the day too", level, 90);
         pt("16 12:01", 0); Is("and puts back what showed", level, 0);
-        Is("an idle rule that waits says so", pr.Status(T("2026-12-16 12:01")), "Idle rule ready: night light 90% after 5 min idle");
+        Is("an idle rule that waits says so", pr.Status(T("2026-12-16 12:01")), "Ready: night\u00a0light\u00a090% once you're away 5 min");
         var sep = new Engine(Config.Parse(new[] {
             "rule on 22:00-06:00 days=every when=always brightness=30 light=50",
             "rule on 23:00-01:00 days=every when=always brightness=as-is light=80" }), v => level = v, () => level, (v, top) => shown.Add("b" + v));
         shown.Clear();
         sep.Tick(T("2026-12-15 23:30"), 0, () => false);
         Is("brightness and night light are decided apart", level + " " + string.Join(",", shown), "80 b30");
-        Is("and the status names both", sep.Status(T("2026-12-15 23:30")), "Night light 80% until " + W("16 01:00", "15 23:30") + ". Brightness 30% until " + W("16 06:00", "15 23:30"));
+        Is("and the status names both", sep.Status(T("2026-12-15 23:30")), "Night\u00a0light\u00a080% until " + W("16 01:00", "15 23:30") + ". Brightness\u00a030% until " + W("16 06:00", "15 23:30"));
 
         // Brightness on two pretend monitors; the second one counts 0 to 50.
         var mons = new[] { new uint[] { 0, 80, 100 }, new uint[] { 0, 40, 50 } };
