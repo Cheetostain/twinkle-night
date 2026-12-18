@@ -249,7 +249,7 @@ class Slot { public int Minute, Strength; }
 class Config
 {
     public List<Slot> Slots = new List<Slot>();
-    public bool Idle, IdleOnlyWhenOn = true, TookSchedule;
+    public bool Idle, IdleOnlyWhenOn = true, IdleDark, TookSchedule;
     public int IdleMinutes = 5, IdleStrength = 100;
     public int BedLight = -1, BedSlider = -1;   // Night Light before bed mode, -1 outside it
     public static readonly string Folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TwinkleNight");
@@ -275,6 +275,7 @@ class Config
                 else if (w[0] == "idle-minutes") c.IdleMinutes = Clamp(n, 1, 999);
                 else if (w[0] == "idle-strength") c.IdleStrength = Clamp(n, 0, 100);
                 else if (w[0] == "idle-only-when-on") c.IdleOnlyWhenOn = n != 0;
+                else if (w[0] == "idle-dark") c.IdleDark = n != 0;
                 else if (w[0] == "took-windows-schedule") c.TookSchedule = n != 0;
                 else if (w[0] == "bed-light") c.BedLight = Clamp(n, -1, 100);
                 else if (w[0] == "bed-slider") c.BedSlider = Clamp(n, -1, 100);
@@ -287,8 +288,8 @@ class Config
     {
         var s = new StringBuilder();
         foreach (var x in Slots) s.AppendFormat(CultureInfo.InvariantCulture, "at {0:00}:{1:00} {2}\r\n", x.Minute / 60, x.Minute % 60, x.Strength);
-        s.AppendFormat(CultureInfo.InvariantCulture, "idle {0}\r\nidle-minutes {1}\r\nidle-strength {2}\r\nidle-only-when-on {3}\r\ntook-windows-schedule {4}\r\nbed-light {5}\r\nbed-slider {6}\r\n",
-            Idle ? 1 : 0, IdleMinutes, IdleStrength, IdleOnlyWhenOn ? 1 : 0, TookSchedule ? 1 : 0, BedLight, BedSlider);
+        s.AppendFormat(CultureInfo.InvariantCulture, "idle {0}\r\nidle-minutes {1}\r\nidle-strength {2}\r\nidle-only-when-on {3}\r\nidle-dark {7}\r\ntook-windows-schedule {4}\r\nbed-light {5}\r\nbed-slider {6}\r\n",
+            Idle ? 1 : 0, IdleMinutes, IdleStrength, IdleOnlyWhenOn ? 1 : 0, TookSchedule ? 1 : 0, BedLight, BedSlider, IdleDark ? 1 : 0);
         return s.ToString();
     }
 
@@ -354,6 +355,9 @@ class Engine
     readonly Func<int> get;
 
     public Engine(Config cfg, Action<int> set, Func<int> get) { Cfg = cfg; this.set = set; this.get = get; }
+
+    // Brightness 0: in bed mode, and while idle if that is set to dim the screens too.
+    public bool Dark { get { return Bed || (Away && Cfg.IdleDark); } }
 
     // Windows changed Night Light behind our back: set it again on the next tick.
     public void Again() { schedule = -1; }
@@ -1074,6 +1078,8 @@ class SettingsWindow : Form
         idle.Add(min); idle.Add(Level("Strength when idle", c.IdleStrength, y, v => { c.IdleStrength = v; app.Changed(); }));
         y += 36;
         Check("Only while night light is already on", c.IdleOnlyWhenOn, 42, y, v => { c.IdleOnlyWhenOn = v; app.Changed(); });   // stays enabled: Windows draws disabled text black
+        y += 34;
+        Check("Brightness 0 too", c.IdleDark, 42, y, v => { c.IdleDark = v; app.Changed(); });
         foreach (var x in idle) x.Enabled = c.Idle;
         y += 38;
         Rule(y);
@@ -1102,7 +1108,7 @@ class App : ApplicationContext
     readonly Flyout panel;
     readonly Latest lightJob = new Latest(NightLight.Set);
     SettingsWindow window;
-    bool bed;
+    bool bed, dark;
     int asked;                  // goes up when the brightness changes, so a slow read from before can't undo it
 
     public App(bool quiet, EventWaitHandle show)
@@ -1200,12 +1206,16 @@ class App : ApplicationContext
         try { took = TakeSchedule(); } catch (Exception e) { Engine.Error = e.Message; }
         // Windows turns Night Light off about a second after its schedule goes, so the strength waits for the next tick.
         if (!took) Engine.Tick(DateTime.Now, Native.IdleMs(), Native.FullScreen);
+        if (Engine.Dark != dark)
+        {
+            dark = Engine.Dark;
+            asked++;
+            Brightness = dark ? 0 : -2;         // read again once the screens have settled
+            Screens.Bed(dark);
+        }
         if (Engine.Bed != bed)
         {
             bed = Engine.Bed;
-            asked++;
-            Brightness = bed ? 0 : -2;          // read again once the screens have settled
-            Screens.Bed(bed);
             if (!bed) LightBack();
         }
         timer.Interval = Engine.Away ? 250 : 2000;   // quick to go back when you touch the mouse
@@ -1360,6 +1370,14 @@ static class Test
         level = 50; at("23:04", 30); Is("turned on by hand: idle works", level, 100);
         at("23:05", 0); level = 0; engine.Again(); at("23:06", 0); Is("set again after Windows changed it", level, 50);
         had = writes; c.Slots.Clear(); at("12:02", 0); Is("no times: leaves it alone", writes, had);
+
+        var dim = new Engine(Config.Parse(new[] { "at 23:00 50", "at 11:00 0", "idle 1", "idle-minutes 3", "idle-strength 100", "idle-dark 1" }), v => { level = v; }, () => level);
+        Action<string, uint> dt = (t, idle) => dim.Tick(DateTime.Parse("2026-12-15 " + t, CultureInfo.InvariantCulture), idle * 60000, () => false);
+        dt("22:00", 30); Is("idle before 11 PM: screens stay lit", dim.Dark, false);
+        dt("23:00", 0); dt("23:05", 3); Is("idle at night: brightness 0 and 100%", dim.Dark + " " + level, "True 100");
+        dt("23:06", 0); Is("input: lit again at 50%", dim.Dark + " " + level, "False 50");
+        dim.Cfg.IdleDark = false; dt("23:10", 3); Is("brightness option off: only the strength", dim.Dark + " " + level, "False 100");
+        Is("idle-dark is saved", Config.Parse(dim.Cfg.Text().Split(new[] { "\r\n" }, StringSplitOptions.None)).IdleDark, false);
 
         level = -1;
         var bed = new Engine(Config.Parse(new[] { "at 23:00 50", "at 11:00 0" }), v => { level = v; writes++; }, () => level);

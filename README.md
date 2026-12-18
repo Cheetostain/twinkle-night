@@ -14,8 +14,9 @@ you leave it on, it ends by itself when your night does (11 AM unless you change
 - **Night Light times:** as many as you want, each with its own strength. Windows has one strength for
   the whole night. It starts with 50% at 11 PM and off at 11 AM, in place of your Windows schedule.
   Bed mode ends at the next time set to 0%.
-- **Idle (off by default):** a different strength after some minutes without mouse or keyboard. A full
-  screen game or video doesn't count as idle.
+- **Idle (off by default):** a different strength after some minutes without mouse or keyboard, and
+  brightness 0 too if you tick it. Touch the mouse or keyboard and it all comes back. A full screen game or
+  video doesn't count as idle.
 
 Times, idle and starting with Windows are under More settings:
 
