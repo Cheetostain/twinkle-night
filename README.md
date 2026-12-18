@@ -6,21 +6,31 @@ you leave it on, it ends by itself when your night does (11 AM unless you change
 
 ![The panel over the tray: brightness and night light sliders, Bed mode and More settings](panel.png)
 
+(Picture from before rules; the notes next to the sliders read a little differently now.)
+
 ## What it does
 
 - **Panel:** click the tray icon for brightness and Night Light sliders. Click anywhere else and it closes.
-- **Bed mode:** double-click the tray icon, or use the button in the panel.
+- **Bed mode:** double-click the tray icon, or use the button in the panel. It beats every rule. It ends
+  when you switch it off or when its night ends: where the night light rule it started in ends, or at 11 AM
+  if none was running.
 - **Brightness:** one slider for all monitors. Scrolling on the tray icon changes it too, 5% a step.
-- **Night Light times:** as many as you want, each with its own strength. Windows has one strength for
-  the whole night. It starts with 50% at 11 PM and off at 11 AM, in place of your Windows schedule.
-  Bed mode ends at the next time set to 0%.
-- **Idle (off by default):** a different strength after some minutes without mouse or keyboard, and
-  brightness 0 too if you tick it. Touch the mouse or keyboard and it all comes back. A full screen game or
-  video doesn't count as idle.
+- **Rules:** as many as you want. Each one has a window of time (it can cross midnight, and the same start
+  and end means all day), the days it starts on, and whether it works all the time or only after some
+  minutes without mouse, keyboard or game controller. It sets brightness, night light or both, and leaves
+  the rest as it is. A switch turns a rule off without deleting it, and Copy makes a variant, like a
+  weekend night that ends later. It starts with night light 50% from 11 PM to 11 AM, in place of your
+  Windows schedule, plus an idle rule you can switch on: brightness 0 and night light 100% after 5 minutes.
+- **Which rule wins:** an idle rule beats an always rule, and among the same kind the lower one in the
+  list wins. Brightness and night light are decided apart, so a rule that leaves brightness as it is lets
+  the next one decide it. A full screen game or video doesn't count as idle.
+- **When rules end:** night light goes off if a rule turned it on, and the screens go back to the
+  brightness they had before the rules changed it. A change you make by hand stays until the rules change
+  their answer, and it wins over that old brightness.
+- **Pause:** right-click the tray icon to pause the rules for an hour, or until the rules running now end
+  (6 AM if none is). While paused, night light goes off and brightness comes back. Bed mode still works.
 
-Times, idle and starting with Windows are under More settings:
-
-![The settings window: night light times, the idle option and starting with Windows](window.png)
+Rules and starting with Windows are under More settings.
 
 It uses Windows' own Night Light, so screenshots and color profiles stay as they are. If the PC crashes
 in bed mode, the screens go back to their old brightness the next time the app starts.
@@ -46,7 +56,17 @@ While it runs, Windows' own Night Light schedule is off, because two schedules w
 tray menu turns it back on. Don't run it next to another brightness app, for the same reason.
 
 To update, quit the app from its tray menu, then run `build.cmd` again. Settings are in
-`%APPDATA%\TwinkleNight`.
+`%APPDATA%\TwinkleNight\settings.txt`, one rule per line, and you can edit them by hand while the app is
+closed:
+
+```
+rule on 23:00-11:00 days=every when=always brightness=as-is light=50
+rule on 23:00-09:00 days=fri,sat when=idle-3min brightness=0 light=100 name=Weekend
+```
+
+`days` is `every`, `weekdays`, `weekends` or a list like `mon,wed,fri`. `brightness` and `light` are a
+percent or `as-is`, and `light` can also be `off`. Settings from an older version, with night light
+times and one idle option, turn into rules the first time the new version starts.
 
 ## Credit
 

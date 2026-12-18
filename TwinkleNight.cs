@@ -244,52 +244,181 @@ static class NightLight
     }
 }
 
-class Slot { public int Minute, Strength; }
+// One rule: a window of time on some days, always or once the PC is idle, with a brightness and a night light.
+class Rule
+{
+    public bool On = true;
+    public string Name = "";
+    // Days: one bit per day the window starts on, Sunday is 1. Idle: 0 for always, else minutes. Bright, Light: -1 leaves
+    // it as is; Light 0 is off.
+    public int From = 23 * 60, To = 11 * 60, Days = 127, Idle, Bright = -1, Light = -1;
+    static readonly string[] Short = { "sun", "mon", "tue", "wed", "thu", "fri", "sat" };
+
+    public bool Does { get { return Bright >= 0 || Light >= 0; } }
+
+    // When the window that holds t started, or MinValue. A window holds its start but not its end, so 23:00 to 11:00 and
+    // 11:00 to 23:00 never overlap. From == To is all day. Wall clock time, so a night with a clock change just works.
+    public DateTime Began(DateTime t)
+    {
+        int m = t.Hour * 60 + t.Minute;
+        if (From < To ? m < From || m >= To : From > To && m >= To && m < From) return DateTime.MinValue;
+        var day = m < From ? t.Date.AddDays(-1) : t.Date;
+        return (Days >> (int)day.DayOfWeek & 1) != 0 ? day.AddMinutes(From) : DateTime.MinValue;
+    }
+
+    public bool Covers(DateTime t) { return Began(t) != DateTime.MinValue; }
+
+    // The end of the window that holds t.
+    public DateTime Ends(DateTime t)
+    {
+        var d = Began(t).Date;
+        return From < To ? d.AddMinutes(To) : d.AddDays(1).AddMinutes(To);
+    }
+
+    // When the next window starts after t, or MaxValue on no day.
+    public DateTime Next(DateTime t)
+    {
+        for (int i = 0; i < 8; i++)
+        {
+            var s = t.Date.AddDays(i).AddMinutes(From);
+            if (s > t && (Days >> (int)s.DayOfWeek & 1) != 0) return s;
+        }
+        return DateTime.MaxValue;
+    }
+
+    public string Title() { return Name != "" ? Name : Summary(); }
+    public string Summary() { return (Idle > 0 ? "Idle " + Idle + " min" : "Always") + ": " + Effect(true, true); }
+
+    public string Effect(bool bright, bool light)
+    {
+        var s = new List<string>();
+        if (bright && Bright >= 0) s.Add("brightness " + Bright + "%");
+        if (light && Light >= 0) s.Add(Light == 0 ? "night light off" : "night light " + Light + "%");
+        return s.Count == 0 ? "changes nothing" : string.Join(", ", s);
+    }
+
+    public Rule Copy() { return (Rule)MemberwiseClone(); }
+
+    // rule on 23:00-11:00 days=every when=idle-3min brightness=0 light=100 name=Bed time
+    public string Line()
+    {
+        return string.Format(CultureInfo.InvariantCulture, "rule {0} {1:00}:{2:00}-{3:00}:{4:00} days={5} when={6} brightness={7} light={8}{9}",
+            On ? "on" : "off", From / 60, From % 60, To / 60, To % 60, DayText(), Idle > 0 ? "idle-" + Idle + "min" : "always",
+            Bright < 0 ? "as-is" : Bright.ToString(CultureInfo.InvariantCulture), Light < 0 ? "as-is" : Light == 0 ? "off" : Light.ToString(CultureInfo.InvariantCulture),
+            Name == "" ? "" : " name=" + Name);
+    }
+
+    string DayText()
+    {
+        if (Days == 127) return "every";
+        if (Days == 62) return "weekdays";
+        if (Days == 65) return "weekends";
+        if (Days == 0) return "none";
+        return string.Join(",", Enumerable.Range(0, 7).Where(d => (Days >> d & 1) != 0).Select(d => Short[d]));
+    }
+
+    // Null for a line that isn't a rule or has no times.
+    public static Rule Parse(string line)
+    {
+        var r = new Rule();
+        int cut = line.IndexOf(" name=");
+        if (cut >= 0) { r.Name = line.Substring(cut + 6); line = line.Substring(0, cut); }
+        var w = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+        if (w.Length < 3 || w[0] != "rule") return null;
+        r.On = w[1] != "off";
+        var t = w[2].Split('-');
+        if (t.Length != 2 || !Config.TryTime(t[0], out r.From) || !Config.TryTime(t[1], out r.To)) return null;
+        foreach (var x in w.Skip(3))
+        {
+            int eq = x.IndexOf('='), n;
+            if (eq < 0) continue;
+            string k = x.Substring(0, eq), v = x.Substring(eq + 1);
+            if (k == "days")
+            {
+                r.Days = v == "every" ? 127 : v == "weekdays" ? 62 : v == "weekends" ? 65 : 0;
+                foreach (var d in v.Split(',')) if (Array.IndexOf(Short, d) >= 0) r.Days |= 1 << Array.IndexOf(Short, d);
+            }
+            else if (k == "when") r.Idle = v.StartsWith("idle-") && v.EndsWith("min") && int.TryParse(v.Substring(5, v.Length - 8), out n) ? Config.Clamp(n, 1, 999) : 0;
+            else if (k == "brightness") r.Bright = int.TryParse(v, out n) ? Config.Clamp(n, 0, 100) : -1;
+            else if (k == "light") r.Light = v == "off" ? 0 : int.TryParse(v, out n) ? Config.Clamp(n, 0, 100) : -1;
+        }
+        return r;
+    }
+}
 
 class Config
 {
-    public List<Slot> Slots = new List<Slot>();
-    public bool Idle, IdleOnlyWhenOn = true, IdleDark, TookSchedule;
-    public int IdleMinutes = 5, IdleStrength = 100;
+    public List<Rule> Rules = new List<Rule>();
+    public bool TookSchedule, Upgraded;     // Upgraded: read from the old format, so it gets saved in the new one
+    public bool RuleLight;      // a rule or bed mode has night light on, so it goes off if the app starts with no rule
     public int BedLight = -1, BedSlider = -1;   // Night Light before bed mode, -1 outside it
     public static readonly string Folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TwinkleNight");
     static readonly string FilePath = Path.Combine(Folder, "settings.txt");
+    public static readonly string[] Defaults = {
+        "rule on 23:00-11:00 days=every when=always brightness=as-is light=50",
+        "rule off 23:00-11:00 days=every when=idle-5min brightness=0 light=100" };
 
     public static Config Load()
     {
         var lines = File.Exists(FilePath) ? File.ReadAllLines(FilePath) : new string[0];
-        return Parse(lines.Any(x => x.StartsWith("idle ")) ? lines : new[] { "at 23:00 50", "at 11:00 0" });   // new or damaged
+        return Parse(lines.Any(x => x.StartsWith("took-windows-schedule ")) ? lines : Defaults);   // new or damaged
     }
 
     public static Config Parse(IEnumerable<string> lines)
     {
         var c = new Config();
+        var times = new SortedDictionary<int, int>();       // the old format, see Upgrade
+        int idle = -1, minutes = 5, strength = 100;
+        bool onlyWhenOn = true, dark = false;
         foreach (var line in lines)
         {
+            if (line.StartsWith("rule ")) { var r = Rule.Parse(line); if (r != null) c.Rules.Add(r); continue; }
             var w = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
             int m, n;
-            if (w.Length == 3 && w[0] == "at" && TryTime(w[1], out m) && int.TryParse(w[2], out n)) c.Slots.Add(new Slot { Minute = m, Strength = Clamp(n, 0, 100) });
+            if (w.Length == 3 && w[0] == "at" && TryTime(w[1], out m) && int.TryParse(w[2], out n)) times[m] = Clamp(n, 0, 100);
             else if (w.Length == 2 && int.TryParse(w[1], out n))
             {
-                if (w[0] == "idle") c.Idle = n != 0;
-                else if (w[0] == "idle-minutes") c.IdleMinutes = Clamp(n, 1, 999);
-                else if (w[0] == "idle-strength") c.IdleStrength = Clamp(n, 0, 100);
-                else if (w[0] == "idle-only-when-on") c.IdleOnlyWhenOn = n != 0;
-                else if (w[0] == "idle-dark") c.IdleDark = n != 0;
+                if (w[0] == "idle") idle = n != 0 ? 1 : 0;
+                else if (w[0] == "idle-minutes") minutes = Clamp(n, 1, 999);
+                else if (w[0] == "idle-strength") strength = Clamp(n, 0, 100);
+                else if (w[0] == "idle-only-when-on") onlyWhenOn = n != 0;
+                else if (w[0] == "idle-dark") dark = n != 0;
                 else if (w[0] == "took-windows-schedule") c.TookSchedule = n != 0;
+                else if (w[0] == "rule-light") c.RuleLight = n != 0;
                 else if (w[0] == "bed-light") c.BedLight = Clamp(n, -1, 100);
                 else if (w[0] == "bed-slider") c.BedSlider = Clamp(n, -1, 100);
             }
         }
+        if (c.Rules.Count == 0 && (times.Count > 0 || idle >= 0)) { c.Upgrade(times, idle, minutes, strength, onlyWhenOn, dark); c.Upgraded = true; }
         return c;
+    }
+
+    // The old format had night light times ("at 23:00 50" holds until the next time) and one idle option. Each time with
+    // a strength becomes an always rule up to the next time. The idle option becomes an idle rule over the same nights, or
+    // all day if it didn't wait for night light to be on.
+    void Upgrade(SortedDictionary<int, int> times, int idle, int minutes, int strength, bool onlyWhenOn, bool dark)
+    {
+        var at = times.Keys.ToList();
+        int n = at.Count;
+        for (int i = 0; i < n; i++)
+            if (times[at[i]] > 0) Rules.Add(new Rule { From = at[i], To = at[(i + 1) % n], Light = times[at[i]] });
+        if (idle < 0) return;
+        Func<int, int, Rule> make = (from, to) => new Rule { On = idle == 1, From = from, To = to, Idle = minutes, Light = strength, Bright = dark ? 0 : -1 };
+        if (!onlyWhenOn || !times.Values.Contains(0)) { Rules.Add(make(0, 0)); return; }
+        for (int i = 0; i < n; i++)
+        {
+            if (times[at[i]] == 0 || times[at[(i + n - 1) % n]] > 0) continue;     // only where a night starts
+            int j = i;
+            while (times[at[j]] > 0) j = (j + 1) % n;
+            Rules.Add(make(at[i], at[j]));
+        }
     }
 
     public string Text()
     {
         var s = new StringBuilder();
-        foreach (var x in Slots) s.AppendFormat(CultureInfo.InvariantCulture, "at {0:00}:{1:00} {2}\r\n", x.Minute / 60, x.Minute % 60, x.Strength);
-        s.AppendFormat(CultureInfo.InvariantCulture, "idle {0}\r\nidle-minutes {1}\r\nidle-strength {2}\r\nidle-only-when-on {3}\r\nidle-dark {7}\r\ntook-windows-schedule {4}\r\nbed-light {5}\r\nbed-slider {6}\r\n",
-            Idle ? 1 : 0, IdleMinutes, IdleStrength, IdleOnlyWhenOn ? 1 : 0, TookSchedule ? 1 : 0, BedLight, BedSlider, IdleDark ? 1 : 0);
+        foreach (var r in Rules) s.Append(r.Line()).Append("\r\n");
+        s.AppendFormat(CultureInfo.InvariantCulture, "took-windows-schedule {0}\r\nbed-light {1}\r\nbed-slider {2}\r\nrule-light {3}\r\n", TookSchedule ? 1 : 0, BedLight, BedSlider, RuleLight ? 1 : 0);
         return s.ToString();
     }
 
@@ -298,32 +427,11 @@ class Config
     // A power cut leaves the old file or the new one, never half of one.
     public static void Write(string path, string text)
     {
-        Directory.CreateDirectory(Folder);
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
         string tmp = path + ".new";
         var data = Encoding.UTF8.GetBytes(text);
         using (var f = new FileStream(tmp, FileMode.Create)) { f.Write(data, 0, data.Length); f.Flush(true); }
         if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
-    }
-
-    // The slot running now: the latest one that has started, or yesterday's last one before the first. Null without slots.
-    public Slot Current(int minute)
-    {
-        return Slots.Where(x => x.Minute <= minute).OrderBy(x => x.Minute).LastOrDefault() ?? Slots.OrderBy(x => x.Minute).LastOrDefault();
-    }
-
-    public Slot Next(int minute)
-    {
-        return Slots.Where(x => x.Minute > minute).OrderBy(x => x.Minute).FirstOrDefault() ?? Slots.OrderBy(x => x.Minute).FirstOrDefault();
-    }
-
-    // Did a time with strength 0, the end of the night, pass after a and up to b?
-    public bool NightEnded(DateTime a, DateTime b)
-    {
-        return Slots.Any(x =>
-        {
-            var t = b.Date.AddMinutes(x.Minute);
-            return x.Strength == 0 && (t > b ? t.AddDays(-1) : t) > a;
-        });
     }
 
     public static bool TryTime(string text, out int minute)
@@ -339,47 +447,179 @@ class Config
     }
 
     public static string TimeText(int minute) { return DateTime.Today.AddMinutes(minute).ToString("t"); }
+    // "11:00 AM", with the day when it is a day or more away.
+    public static string When(DateTime t, DateTime now) { return (t - now >= TimeSpan.FromHours(24) ? t.ToString("ddd") + " " : "") + t.ToString("t"); }
     public static int Clamp(int v, int lo, int hi) { return Math.Max(lo, Math.Min(hi, v)); }
 }
 
-// Decides the strength. It only acts when the answer changes, so a change made by hand in Windows stays until then.
+// One setting the rules decide: night light or brightness. The rules give a base value (always rules) and a top value
+// (an idle rule or bed mode), -1 for none. It only acts when one of them changes, so a change made by hand stays until then.
+class Channel
+{
+    public const int Nothing = -2, Release = -1, Recall = -3;
+    int b = -2, t = -1;         // -2: not known yet, at the start
+    bool stale;                 // the base changed under the top value, so what showed before it is out of date
+    public bool Force;          // set the value again even if it didn't change
+
+    // What to do: a value to set, Recall (put back what showed when the top value started), Release (no rule wants it
+    // any more: give it back) or Nothing. starts: the top value starts now, so keep what shows for Recall.
+    public int Step(int nb, int nt, out bool starts)
+    {
+        int ob = b, ot = t;
+        b = nb; t = nt;
+        starts = nt >= 0 && ot < 0;
+        if (starts) stale = nb != ob;
+        else if (nb != ob) stale = true;
+        int a = Nothing;
+        if (nt >= 0) { if (nt != ot) a = nt; }
+        else if (ot >= 0) a = !stale ? Recall : nb >= 0 ? nb : Release;
+        else if (nb != ob) a = nb >= 0 ? nb : Release;
+        if (Force && a == Nothing && (nt >= 0 || nb >= 0)) a = nt >= 0 ? nt : nb;
+        Force = false;
+        return a;
+    }
+
+    public Channel Copy() { return (Channel)MemberwiseClone(); }
+}
+
+// Decides night light and brightness from the rules. An idle rule beats an always rule, and among the same kind the
+// lower one in the list wins. Bed mode beats every rule, and it also works while the rules are paused.
 class Engine
 {
     public readonly Config Cfg;
-    public bool Away, Bed;      // Bed: full strength until it is switched off or the night ends
+    public bool Away, Bed;      // Bed: brightness 0 and night light 100% until it is switched off or the night ends
+    public DateTime BedEnds, Paused = DateTime.MinValue;   // Paused: rules are off until then
+    public Rule LightRule, BrightRule;      // what decided each at the last tick, null for nothing
     public string Error;
-    int schedule = -1, before = -1;
-    bool inBed;
-    DateTime last = DateTime.MaxValue;
+    Channel light = new Channel(), bright = new Channel();
+    int under = -1, wrote = -1;     // night light when an idle rule or bed mode started; the last strength set
+    bool bedOn;
     readonly Action<int> set;
     readonly Func<int> get;
+    readonly Action<int, bool> screens;     // a percent, Channel.Recall or Channel.Release; true when it is a top value
 
-    public Engine(Config cfg, Action<int> set, Func<int> get) { Cfg = cfg; this.set = set; this.get = get; }
+    public Engine(Config cfg, Action<int> set, Func<int> get, Action<int, bool> screens)
+    {
+        Cfg = cfg; this.set = set; this.get = get; this.screens = screens;
+        if (cfg.RuleLight) wrote = 100;     // the last run left a rule's night light on: the first tick with no rule turns it off
+    }
 
-    // Brightness 0: in bed mode, and while idle if that is set to dim the screens too.
-    public bool Dark { get { return Bed || (Away && Cfg.IdleDark); } }
+    public bool IsPaused(DateTime now) { return now < Paused; }
 
     // Windows changed Night Light behind our back: set it again on the next tick.
-    public void Again() { schedule = -1; }
+    public void Again() { light.Force = true; }
 
     public void Tick(DateTime now, uint idleMs, Func<bool> fullScreen)
     {
-        var slot = Cfg.Current(now.Hour * 60 + now.Minute);
-        int s = slot == null ? schedule : slot.Strength;
-        if (Bed && Cfg.NightEnded(last, now)) Bed = false;
-        last = now;
+        if (Bed != bedOn) { bedOn = Bed; if (Bed) BedEnds = NightEnd(now); }
+        if (Bed && now >= BedEnds) Bed = bedOn = false;
+        Rule lb = null, lt = null, bb = null, bt = null;
+        bool away = false, paused = IsPaused(now);
+        bool? full = null;
+        foreach (var r in Cfg.Rules)
+        {
+            if (paused || !r.On || !r.Does || !r.Covers(now)) continue;
+            if (r.Idle > 0)
+            {
+                if (idleMs < r.Idle * 60000u) continue;
+                // A game or a film sends no mouse or keyboard input. Once idle, a full screen saver can't wake it.
+                if (!Away && (full ?? (full = fullScreen()).Value)) continue;
+                away = true;
+            }
+            if (r.Light >= 0) { if (r.Idle > 0) lt = r; else lb = r; }
+            if (r.Bright >= 0) { if (r.Idle > 0) bt = r; else bb = r; }
+        }
+        Away = away;
+        LightRule = lt ?? lb; BrightRule = bt ?? bb;
+        bool starts;
+        int a = bright.Step(bb == null ? -1 : bb.Bright, Bed ? 0 : bt == null ? -1 : bt.Bright, out starts);
+        if (a == Channel.Recall && bb == null) a = Channel.Release;   // nothing was under it but the brightness from before the rules
+        if (a != Channel.Nothing) screens(a, a >= 0 && (Bed || bt != null));
+        var was = light.Copy();
         try
         {
-            bool away = Cfg.Idle && idleMs >= Cfg.IdleMinutes * 60000u && (Away || !fullScreen());
-            if (away && Cfg.IdleOnlyWhenOn) away = s != schedule ? s > 0 : Away || get() > 0;
-            if (s == schedule && away == Away && Bed == inBed) return;
-            if (s != schedule) before = s;          // a new time slot wins over anything set by hand
-            else if ((away || Bed) && !Away && !inBed) before = get();   // remember what was showing
-            int level = Bed ? 100 : away ? Cfg.IdleStrength : before;
-            if (level >= 0) set(level);
-            schedule = s; Away = away; inBed = Bed; Error = null;
+            a = light.Step(lb == null ? -1 : lb.Light, Bed ? 100 : lt == null ? -1 : lt.Light, out starts);
+            if (starts) under = get();
+            if (a == Channel.Recall) a = under;
+            else if (a == Channel.Release) a = wrote > 0 ? 0 : Channel.Nothing;    // off, if a rule had turned it on
+            if (a >= 0) { set(a); wrote = a; }
+            // Kept on disk for a restart. A strength put back with no rule and no bed mode is one set by hand.
+            Cfg.RuleLight = wrote > 0 && (lb != null || lt != null || Bed);
+            Error = null;
         }
-        catch (Exception e) { Error = e.Message; }  // the next tick tries again
+        catch (Exception e) { light = was; Error = e.Message; }  // the next tick tries again
+    }
+
+    // Bed mode ends with its night: where the always rule with night light on that holds its start ends, else at 11 AM.
+    DateTime NightEnd(DateTime now)
+    {
+        var r = Cfg.Rules.LastOrDefault(x => x.On && x.Idle == 0 && x.Light > 0 && x.Covers(now));
+        if (r != null) return r.Ends(now);
+        var t = now.Date.AddHours(11);
+        return t > now ? t : t.AddDays(1);
+    }
+
+    // Where "Pause until" stops: when the rules running now end. When none is, it skips the coming night: the end of the
+    // windows that start before the next 6 AM, or 6 AM if none does.
+    public DateTime PauseEnd(DateTime now)
+    {
+        var ends = Cfg.Rules.Where(r => r.On && r.Does && r.Covers(now)).Select(r => r.Ends(now)).ToList();
+        if (ends.Count > 0) return ends.Max();
+        var t = now.Date.AddHours(6);
+        if (t <= now) t = t.AddDays(1);
+        return Cfg.Rules.Where(r => r.On && r.Does && r.Next(now) < t).Select(r => r.Ends(r.Next(now))).DefaultIfEmpty(t).Max();
+    }
+
+    // When a rule stops by itself, also across windows that follow on, as all day ones do. MaxValue: not this week.
+    public static DateTime Until(Rule r, DateTime now)
+    {
+        if (!r.Covers(now)) return now;
+        var t = r.Ends(now);
+        for (int i = 0; i < 8; i++, t = r.Ends(t)) if (!r.Covers(t)) return t;
+        return DateTime.MaxValue;
+    }
+
+    // "Night light 50% until 11:00 AM", for the tray icon and the settings window.
+    public string Status(DateTime now)
+    {
+        if (Error != null) return Error;
+        if (Bed) return "Bed mode until " + Config.When(BedEnds, now);
+        if (IsPaused(now)) return "Rules paused until " + Config.When(Paused, now);
+        Rule l = LightRule, b = BrightRule;
+        if (l == null && b == null)
+        {
+            // An idle rule that covers now but isn't idle yet: the one that comes first, the lower one on a tie.
+            var idle = Cfg.Rules.Where(r => r.On && r.Does && r.Idle > 0 && r.Covers(now)).Reverse().OrderBy(r => r.Idle).FirstOrDefault();
+            if (idle != null)
+            {
+                var w = (idle.Name != "" ? idle.Name + " ready: " : "Idle rule ready: ") + idle.Effect(true, true) + " after " + idle.Idle + " min idle";
+                return char.ToUpper(w[0]) + w.Substring(1);
+            }
+            var next = Cfg.Rules.Where(r => r.On && r.Does).Select(r => r.Next(now)).DefaultIfEmpty(DateTime.MaxValue).Min();
+            return next == DateTime.MaxValue ? "No rules on" : "No rule now. Next at " + Config.When(next, now);
+        }
+        string s = l == null ? "" : Part(l, l == b, true, now);
+        if (b != null && b != l) s += (s == "" ? "" : ". ") + Part(b, true, false, now);
+        return s;
+    }
+
+    static string Part(Rule r, bool bright, bool light, DateTime now)
+    {
+        var until = Until(r, now);
+        string s = (r.Name != "" ? r.Name + ": " : r.Idle > 0 ? "Idle: " : "") + r.Effect(bright, light)
+            + (r.Idle > 0 ? " until you move the mouse" : until == DateTime.MaxValue ? "" : " until " + Config.When(until, now));
+        return char.ToUpper(s[0]) + s.Substring(1);
+    }
+
+    // The short note next to a slider in the panel.
+    public string Note(bool forLight, DateTime now)
+    {
+        if (Bed) return "bed mode until " + Config.When(BedEnds, now);
+        if (IsPaused(now)) return "rules paused";
+        var r = forLight ? LightRule : BrightRule;
+        if (r == null) return "";
+        var until = Until(r, now);
+        return r.Idle > 0 ? "idle" : until == DateTime.MaxValue ? "" : "until " + Config.When(until, now);
     }
 }
 
@@ -394,11 +634,39 @@ static class Native
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int size);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] public static extern int SetWindowTheme(IntPtr h, string app, string id);
+    [StructLayout(LayoutKind.Sequential)] struct Pad { public uint Packet; public ushort Buttons; public byte Left, Right; public short LX, LY, RX, RY; }
+    [DllImport("xinput1_4.dll")] static extern int XInputGetState(int user, out Pad p);
+    static readonly Pad[] pads = new Pad[4];
+    static int padAt = Environment.TickCount;
+    static bool noPads;
 
     public static uint IdleMs()
     {
         var i = new LastInput { Size = 8 };
-        return GetLastInputInfo(ref i) ? unchecked((uint)Environment.TickCount - i.Tick) : 0;
+        uint ms = GetLastInputInfo(ref i) ? unchecked((uint)Environment.TickCount - i.Tick) : 0;
+        return Math.Min(ms, PadIdleMs());
+    }
+
+    // Windows doesn't count a game controller as input. A button, a trigger or a stick past its dead zone counts here, so
+    // a game in a window isn't idle. Small drift of a stick at rest doesn't count.
+    static uint PadIdleMs()
+    {
+        if (!noPads)
+            try
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    Pad p, o = pads[i];
+                    if (XInputGetState(i, out p) != 0) continue;
+                    if (p.Buttons != o.Buttons || Math.Abs(p.Left - o.Left) > 30 || Math.Abs(p.Right - o.Right) > 30
+                        || Math.Abs(p.LX - o.LX) > 8000 || Math.Abs(p.LY - o.LY) > 8000 || Math.Abs(p.RX - o.RX) > 8000 || Math.Abs(p.RY - o.RY) > 8000)
+                    { pads[i] = p; padAt = Environment.TickCount; }
+                }
+            }
+            catch (Exception) { noPads = true; }   // no xinput1_4.dll
+        return unchecked((uint)(Environment.TickCount - padAt));
     }
 
     // A game or a full screen video. Controllers and films send no mouse or keyboard input, so they would look idle.
@@ -445,8 +713,8 @@ static class Native
 }
 
 // Monitor brightness over DDC/CI, the same channel the buttons on the monitor use. Monitors are slow and sometimes
-// don't answer, so all of it runs on one thread that tries again. What each monitor was at before bed mode is kept in
-// a file until it is back, so a crash or a power cut can't leave the screens dark for good.
+// don't answer, so all of it runs on one thread that tries again. What each monitor was at before the rules or bed mode
+// changed it is kept in a file until it is back, so a crash or a power cut can't leave the screens dark for good.
 static class Screens
 {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Physical { public IntPtr Handle; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Name; }
@@ -463,16 +731,35 @@ static class Screens
     [DllImport("dxva2.dll")] static extern bool GetMonitorBrightness(IntPtr h, out uint min, out uint now, out uint max);
     [DllImport("dxva2.dll")] static extern bool SetMonitorBrightness(IntPtr h, uint v);
 
-    static readonly string FilePath = Path.Combine(Config.Folder, "before-bed.txt");
-    static readonly Dictionary<string, uint> before = new Dictionary<string, uint>();   // monitor id, raw brightness
-    static readonly HashSet<string> dimmed = new HashSet<string>();     // done in this bed mode: brightness set by hand stays
+    // The monitors and how to talk to them. The tests put pretend ones here.
+    public delegate bool Reader(IntPtr h, out uint min, out uint now, out uint max);
+    public static Action<Action<string, bool, IntPtr>> Monitors = All;
+    public static Reader Read = GetMonitorBrightness;
+    public static Func<IntPtr, uint, bool> Write = SetMonitorBrightness;
+    public static int Settle = 80;
+    public static string FilePath = Path.Combine(Config.Folder, "before-bed.txt");
+
+    // Monitor id, raw brightness. before: from before the rules or bed mode, kept in the file. under: what showed under an
+    // idle rule or bed mode, to put back after it.
+    static readonly Dictionary<string, uint> before = new Dictionary<string, uint>(), under = new Dictionary<string, uint>();
+    static readonly HashSet<string> reached = new HashSet<string>();     // got the current goal: brightness set by hand since then stays
     static readonly object io = new object(), want = new object();
-    public static Action Settled;       // bed mode is on, or over, on every screen that answers
+    public static Action Settled;       // what is wanted is done on every screen that answers
     static readonly AutoResetEvent go = new AutoResetEvent(false);
-    static bool dark, changed;
-    static int level = -1;
+    static int goal = Channel.Release, level = -1, gen, seen, topGen, topSeen;
+    static bool top, changed;
 
     public static void Start()
+    {
+        Load();
+        lock (want) changed = before.Count > 0;
+        if (changed) go.Set();
+        new Thread(Work) { IsBackground = true, Name = "screens" }.Start();
+    }
+
+    // What a crash left in the file. It goes back on the screens unless a rule wants them otherwise, and then it is
+    // still what they get at the end.
+    public static void Load()
     {
         try
         {
@@ -481,23 +768,22 @@ static class Screens
                 {
                     var w = line.Split(new[] { ' ' }, 2);
                     uint v;
-                    if (w.Length == 2 && uint.TryParse(w[0], out v)) before[w[1]] = v;
+                    if (w.Length == 2 && uint.TryParse(w[0], out v)) lock (io) before[w[1]] = v;
                 }
         }
         catch (Exception) { }       // unreadable: start without it
-        changed = before.Count > 0;
-        if (changed) go.Set();
-        new Thread(Work) { IsBackground = true, Name = "screens" }.Start();
     }
 
-    public static void Bed(bool on)
+    // What the rules want: a percent on every screen, Channel.Recall to put back what showed before an idle rule or bed
+    // mode, or Channel.Release for the brightness from before the rules. onTop: v comes from an idle rule or bed mode, so
+    // what shows under it is kept for Recall.
+    public static void Want(int v, bool onTop)
     {
-        lock (io) dimmed.Clear();
-        lock (want) { dark = on; changed = true; level = -1; }
+        lock (want) { if (onTop && !top) topGen++; goal = v; top = onTop; gen++; changed = true; }
         go.Set();
     }
 
-    // A screen was plugged in, switched on or woke up: it may still need dimming, or its old brightness.
+    // A screen was plugged in, switched on or woke up: it may still need the goal, or its old brightness.
     public static void Again() { lock (want) changed = true; go.Set(); }
 
     public static void Set(int percent) { lock (want) level = percent; go.Set(); }
@@ -511,7 +797,7 @@ static class Screens
             Each((id, primary, h) =>
             {
                 uint min, now, max;
-                if (!GetMonitorBrightness(h, out min, out now, out max) || max <= min) return;
+                if (!Read(h, out min, out now, out max) || max <= min) return;
                 any = (int)Math.Round((now - min) * 100.0 / (max - min));
                 if (primary) main = any;
             });
@@ -523,8 +809,8 @@ static class Screens
     // On the way out: one last try to bring the screens back. The file covers the rest at the next start.
     public static void Leave()
     {
-        lock (want) { dark = false; changed = false; level = -1; }
-        try { for (int i = 0; i < 4 && !Back(); i++) Thread.Sleep(150); } catch (Exception) { }
+        lock (want) { goal = Channel.Release; top = false; gen++; changed = false; level = -1; }
+        try { for (int i = 0; i < 4 && !Back(before); i++) Thread.Sleep(150); } catch (Exception) { }
     }
 
     static void Work()
@@ -533,77 +819,92 @@ static class Screens
         while (true)
         {
             if (go.WaitOne(wait)) tries = 0;
-            bool d, c;
-            int v;
-            lock (want) { d = dark; c = changed; v = level; changed = false; level = -1; }
-            bool done = true, set = true;
-            try
-            {
-                if (v >= 0)
-                {
-                    Each((id, primary, h) =>
-                    {
-                        uint min, now, max;
-                        if (!GetMonitorBrightness(h, out min, out now, out max) || !Put(h, min + (uint)Math.Round((max - min) * v / 100.0))) set = false;
-                        else if (!d && before.Remove(id)) Keep();       // set by hand: that wins over what was there before bed
-                    });
-                }
-                if (c) done = d ? Dim() : Back();
-                if (c && done && Settled != null) Settled();
-            }
-            catch (Exception) { done = !c; set = v < 0; }
-            // A monitor without DDC/CI never answers, so dimming gives up. Coming back never does: the screens may be asleep.
-            if (d && tries >= 8) done = true;
-            if (tries >= 8) set = true;
-            lock (want)
-            {
-                if (!done) changed = true;
-                if (!set && level < 0 && dark == d) level = v;
-            }
-            wait = done && set ? -1 : tries < 8 ? 400 : tries < 200 ? 5000 : 60000;
+            wait = Pass(tries >= 8) ? -1 : tries < 8 ? 400 : tries < 200 ? 5000 : 60000;
             tries++;
         }
     }
+
+    // One go at what is wanted. False while something is left to try again. giveUp: a monitor without DDC/CI never
+    // answers, so setting a level stops trying. Putting old values back never does: the screens may be asleep.
+    public static bool Pass(bool giveUp)
+    {
+        int g, v, n, tn;
+        bool c, t;
+        lock (want) { g = goal; v = level; c = changed; t = top; n = gen; tn = topGen; changed = false; level = -1; }
+        bool done = true, set = true;
+        try
+        {
+            lock (io)
+            {
+                if (n != seen) { reached.Clear(); seen = n; }
+                if (tn != topSeen) { under.Clear(); topSeen = tn; }
+            }
+            if (v >= 0)
+                Each((id, primary, h) =>
+                {
+                    uint min, now, max;
+                    if (!Read(h, out min, out now, out max) || !Put(h, Raw(min, max, v))) set = false;
+                    else if (!t && before.Remove(id)) Keep();   // set by hand: that wins over what was there before the rules
+                });
+            if (c) done = g >= 0 ? To(g, t, n) : Back(g == Channel.Recall ? under : before);
+            if (c && done && Settled != null) Settled();
+        }
+        catch (Exception) { done = !c; set = v < 0; }
+        if (g >= 0 && giveUp) done = true;
+        if (giveUp) set = true;
+        lock (want)
+        {
+            if (!done) changed = true;
+            if (!set && level < 0 && gen == n) level = v;
+        }
+        return done && set;
+    }
+
+    static uint Raw(uint min, uint max, int percent) { return min + (uint)Math.Round((max - min) * percent / 100.0); }
 
     // Monitors drop commands that come too fast, so look whether it took. While a slider is moving the next value is
     // already waiting and the check would only slow it down.
     static bool Put(IntPtr h, uint v)
     {
-        if (!SetMonitorBrightness(h, v)) return false;
+        if (!Write(h, v)) return false;
         lock (want) if (level >= 0) return true;
-        Thread.Sleep(80);
+        Thread.Sleep(Settle);
         uint min, now, max;
-        return GetMonitorBrightness(h, out min, out now, out max) && now == v;
+        return Read(h, out min, out now, out max) && now == v;
     }
 
-    static bool Dim()
+    static bool To(int g, bool t, int n)
     {
         bool all = true;
         Each((id, primary, h) =>
         {
             uint min, now, max;
-            lock (want) if (!dark) return;
-            if (dimmed.Contains(id)) return;
-            if (!GetMonitorBrightness(h, out min, out now, out max)) { all = false; return; }
-            // On a second try the screen may be halfway down, so the first value seen is the one to keep.
-            if (now != min && !before.ContainsKey(id)) { before[id] = now; Keep(); }
-            if (now == min || Put(h, min)) dimmed.Add(id); else all = false;
+            lock (want) if (gen != n) return;      // something newer waits
+            if (reached.Contains(id)) return;
+            if (!Read(h, out min, out now, out max)) { all = false; return; }
+            uint raw = Raw(min, max, g);
+            // Only the first value seen is kept: on a second try the screen may be partway there, and going from one
+            // rule to the next must not keep the first rule's value, or each night would end a little darker.
+            if (now != raw && !before.ContainsKey(id)) { before[id] = now; Keep(); }
+            if (t && !under.ContainsKey(id)) under[id] = now;
+            if (now == raw || Put(h, raw)) reached.Add(id); else all = false;
         });
         return all;
     }
 
-    static bool Back()
+    // Puts back the values in d: those from before the rules (also after a crash), or those under an idle rule or bed mode.
+    static bool Back(Dictionary<string, uint> d)
     {
         lock (io)
         {
-            if (before.Count == 0) return true;
+            if (d.Count == 0) return true;
             Each((id, primary, h) =>
             {
                 uint v;
-                if (before.TryGetValue(id, out v) && Put(h, v)) before.Remove(id);
+                if (d.TryGetValue(id, out v) && Put(h, v)) d.Remove(id);
             });
-            Keep();
-            return before.Count == 0;
+            if (d == before) Keep();
+            return d.Count == 0;
         }
     }
 
@@ -613,23 +914,22 @@ static class Screens
         else Config.Write(FilePath, string.Join("\r\n", before.Select(x => x.Value + " " + x.Key)));
     }
 
-    static void Each(Action<string, bool, IntPtr> f)
+    static void Each(Action<string, bool, IntPtr> f) { lock (io) Monitors(f); }
+
+    static void All(Action<string, bool, IntPtr> f)
     {
-        lock (io)
+        var all = new List<IntPtr>();
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (m, dc, r, data) => { all.Add(m); return true; }, IntPtr.Zero);
+        foreach (var m in all)
         {
-            var all = new List<IntPtr>();
-            EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (m, dc, r, data) => { all.Add(m); return true; }, IntPtr.Zero);
-            foreach (var m in all)
-            {
-                var info = new Info { Size = Marshal.SizeOf(typeof(Info)) };
-                var dev = new Device { Size = Marshal.SizeOf(typeof(Device)) };
-                uint n;
-                if (!GetMonitorInfo(m, ref info) || !EnumDisplayDevices(info.Device, 0, ref dev, 1) || !GetNumberOfPhysicalMonitorsFromHMONITOR(m, out n) || n == 0) continue;
-                var p = new Physical[n];
-                if (!GetPhysicalMonitorsFromHMONITOR(m, n, p)) continue;
-                for (int i = 0; i < n; i++)
-                    try { f(dev.Id + "|" + i, (info.Flags & 1) != 0, p[i].Handle); } finally { DestroyPhysicalMonitor(p[i].Handle); }
-            }
+            var info = new Info { Size = Marshal.SizeOf(typeof(Info)) };
+            var dev = new Device { Size = Marshal.SizeOf(typeof(Device)) };
+            uint n;
+            if (!GetMonitorInfo(m, ref info) || !EnumDisplayDevices(info.Device, 0, ref dev, 1) || !GetNumberOfPhysicalMonitorsFromHMONITOR(m, out n) || n == 0) continue;
+            var p = new Physical[n];
+            if (!GetPhysicalMonitorsFromHMONITOR(m, n, p)) continue;
+            for (int i = 0; i < n; i++)
+                try { f(dev.Id + "|" + i, (info.Flags & 1) != 0, p[i].Handle); } finally { DestroyPhysicalMonitor(p[i].Handle); }
         }
     }
 }
@@ -698,19 +998,21 @@ static class Look
 {
     public static readonly Color Back = Color.FromArgb(28, 27, 26), Field = Color.FromArgb(46, 44, 42), Edge = Color.FromArgb(92, 88, 84),
         Ink = Color.FromArgb(242, 238, 232), Soft = Color.FromArgb(176, 169, 160), Foot = Color.FromArgb(20, 19, 18), Warm = Color.FromArgb(255, 164, 72);
-    public static readonly Font Text = new Font("Segoe UI", 10f), Big = new Font("Segoe UI Semibold", 15f);
+    public static readonly Font Text = new Font("Segoe UI", 10f), Head = new Font("Segoe UI Semibold", 10f), Big = new Font("Segoe UI Semibold", 15f);
 }
 
 class Slider : Control
 {
     int level;
+    public int Min;
+    public bool Wheel = true;   // off where the wheel should scroll the window instead
     public event Action Changed;
     public int Value
     {
         get { return level; }
         set
         {
-            int v = Config.Clamp(value, 0, 100);
+            int v = Config.Clamp(value, Min, 100);
             if (v == level) return;
             level = v;
             Invalidate();
@@ -738,7 +1040,7 @@ class Slider : Control
     protected override void OnMouseDown(MouseEventArgs e) { Focus(); if (e.Button == MouseButtons.Left) From(e.X); }
     protected override void OnMouseMove(MouseEventArgs e) { if (e.Button == MouseButtons.Left) From(e.X); }
     readonly Notches notches = new Notches();
-    protected override void OnMouseWheel(MouseEventArgs e) { Value += notches.Add(e.Delta) * 5; }
+    protected override void OnMouseWheel(MouseEventArgs e) { if (Wheel) Value += notches.Add(e.Delta) * 5; else base.OnMouseWheel(e); }
     protected override bool IsInputKey(Keys k) { return (k >= Keys.PageUp && k <= Keys.Down) || base.IsInputKey(k); }
     protected override void OnKeyDown(KeyEventArgs e)
     {
@@ -906,11 +1208,11 @@ class Flyout : Form
         bright.Enabled = v >= 0;
         if (v >= 0 && !bright.Capture) bright.Value = v;
         brightText.Text = v >= 0 ? bright.Value + "%" : "";
-        brightNote.Text = v == -1 ? "no screen answers" : "";
+        brightNote.Text = v == -1 ? "no screen answers" : app.Engine.Note(false, DateTime.Now);
         if (!light.Capture && Environment.TickCount - moved > 1000)
             try { light.Value = NightLight.Strength(); } catch (Exception) { }
         lightText.Text = light.Value + "%";
-        lightNote.Text = app.Until();
+        lightNote.Text = app.Engine.Note(true, DateTime.Now);
         bed.On = app.Engine.Bed;
         showing = false;
     }
@@ -947,11 +1249,36 @@ class Flyout : Form
     }
 }
 
+// A dark list that leaves the mouse wheel to the window, so scrolling past it can't change it. Windows draws the
+// arrow and the frame light, so they are drawn again on top.
+class Choice : ComboBox
+{
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x20A && !DroppedDown && Parent != null) { Native.SendMessage(Parent.Handle, m.Msg, m.WParam, m.LParam); return; }
+        base.WndProc(ref m);
+        if (m.Msg == 0x0F) Frame();
+    }
+
+    void Frame()
+    {
+        using (var g = Graphics.FromHwnd(Handle))
+        {
+            int w = SystemInformation.HorizontalScrollBarArrowWidth, cx = Width - w / 2 - 2, cy = Height / 2, d = Math.Max(3, Height / 7);
+            using (var b = new SolidBrush(BackColor)) g.FillRectangle(b, Width - w - 2, 1, w + 1, Height - 2);
+            using (var p = new Pen(Look.Edge)) g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var p = new Pen(Look.Soft, Math.Max(1.5f, Height / 16f))) g.DrawLines(p, new[] { new Point(cx - d, cy - d / 2), new Point(cx, cy + d / 2), new Point(cx + d, cy - d / 2) });
+        }
+    }
+}
+
 class SettingsWindow : Form
 {
     readonly App app;
     Label status;
-    readonly Panel body = new Panel();
+    readonly Panel body = new Panel { AutoScroll = true };
+    readonly HashSet<Rule> picking = new HashSet<Rule>();   // rules that show a button per day
     readonly float k;
 
     public SettingsWindow(App app)
@@ -960,7 +1287,7 @@ class SettingsWindow : Form
         using (var g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96f;
         Text = "Twinkle Night"; Icon = app.Star; Font = Look.Text; BackColor = Look.Back; ForeColor = Look.Ink;
         FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; MinimizeBox = false; StartPosition = FormStartPosition.CenterScreen;
-        body.Location = P(0, 16);
+        body.HandleCreated += (o, e) => Native.SetWindowTheme(body.Handle, "DarkMode_Explorer", null);   // a dark scroll bar
         Controls.Add(body);
         Build();
         FormClosing += (o, e) => ActiveControl = null;   // a time still being typed counts
@@ -1002,95 +1329,217 @@ class SettingsWindow : Form
         return c;
     }
 
-    Slider Level(string name, int value, int y, Action<int> set)
+    ComboBox Pick(string name, string[] items, int index, int x, int y, int w, Action<int> set)
     {
-        var s = new Slider(name, value) { Location = P(124, y), Size = S(204, 28) };
-        var l = new Label { Text = value + "%", Location = P(332, y), Size = S(48, 28), TextAlign = ContentAlignment.MiddleRight };
+        var b = new Choice { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Look.Field, ForeColor = Look.Ink, AccessibleName = name, Location = P(x, y), Width = (int)(w * k) };
+        b.Items.AddRange(items);
+        b.SelectedIndex = index;
+        b.SelectedIndexChanged += (o, e) => set(b.SelectedIndex);
+        body.Controls.Add(b);
+        return b;
+    }
+
+    // The wheel scrolls the window here, not the slider.
+    Slider Level(string name, int value, int min, int x, int y, out Label text, Action<int> set)
+    {
+        var s = new Slider(name, value) { Min = min, Wheel = false, Location = P(x, y), Size = S(124, 28) };
+        var l = new Label { Text = value + "%", Location = P(x + 124, y), Size = S(48, 28), TextAlign = ContentAlignment.MiddleRight };
         s.Changed += () => { l.Text = s.Value + "%"; set(s.Value); };
         body.Controls.Add(s); body.Controls.Add(l);
+        text = l;
         return s;
     }
 
-    void Rule(int y) { body.Controls.Add(new Label { BackColor = Look.Field, Location = P(24, y), Size = S(390, 1) }); }
-    // After adding or removing a row. Focus goes to the new row's time, or to "Add a time".
-    void Rebuild(Slot focus)
+    Label Words(string text, int x, int y, int w)
+    {
+        var l = new Label { Text = text, Location = P(x, y), Size = S(w, 28), TextAlign = ContentAlignment.MiddleLeft };
+        body.Controls.Add(l);
+        return l;
+    }
+
+    static T Tagged<T>(T x, Rule r, string what) where T : Control { x.Tag = r; x.Name = what; return x; }
+    void Line(int y) { body.Controls.Add(new Label { BackColor = Look.Field, Location = P(24, y), Size = S(390, 1) }); }
+
+    // After a change to the list. Focus goes back to the same place in the rule, or to "Add a rule".
+    void Rebuild(Rule focus, string what)
     {
         BeginInvoke((Action)(() =>
         {
             Build();
-            foreach (Control x in body.Controls) if (focus != null ? x.Tag == focus : x.Text == "Add a time") { x.Focus(); break; }
+            var all = body.Controls.Cast<Control>().ToList();
+            var f = all.FirstOrDefault(x => focus != null && x.Tag == focus && x.Name == what && x.Visible)
+                ?? all.FirstOrDefault(x => focus != null && x.Tag == focus && x.Name == "title")
+                ?? all.FirstOrDefault(x => x.Name == "add");
+            if (f != null) { f.Focus(); body.ScrollControlIntoView(f); }
         }));
+    }
+
+    void Shift(int from, int to)
+    {
+        var c = app.Engine.Cfg;
+        var r = c.Rules[from];
+        c.Rules[from] = c.Rules[to]; c.Rules[to] = r;
+        app.Changed();
+        Rebuild(r, to < from ? (to > 0 ? "up" : "down") : (to < c.Rules.Count - 1 ? "down" : "up"));
     }
 
     void Build()
     {
         var c = app.Engine.Cfg;
+        var at = body.AutoScrollPosition;
         body.SuspendLayout();
+        body.AutoScrollPosition = Point.Empty;      // new controls are placed from the top
         foreach (Control old in body.Controls.Cast<Control>().ToArray()) old.Dispose();
-        int y = 0;
-        body.Controls.Add(new Label { Text = "Night light", Font = Look.Big, Location = P(20, y), AutoSize = true });
+        int y = 16;
+        body.Controls.Add(new Label { Text = "Rules", Font = Look.Big, Location = P(20, y), AutoSize = true });
         y += 32;
         status = new Label { Text = app.Status(), ForeColor = Look.Soft, Location = P(22, y), Size = S(392, 38) };
         body.Controls.Add(status);
         y += 40;
-        c.Slots.Sort((a, b) => a.Minute.CompareTo(b.Minute));
-        foreach (var each in c.Slots)
-        {
-            var slot = each;
-            string at = Config.TimeText(slot.Minute);
-            var time = Box("Time", at, 24, y + 1, 88);
-            time.Tag = slot;
-            var level = Level("Strength from " + at, slot.Strength, y, v => { slot.Strength = v; app.Changed(); });
-            var remove = Flat("\u00D7", "Remove " + at, 386, y, 30);
-            remove.Click += (o, e) => { c.Slots.Remove(slot); app.Changed(); Rebuild(null); };
-            time.Leave += (o, e) =>
-            {
-                int m;
-                if (Config.TryTime(time.Text, out m) && m != slot.Minute && c.Slots.All(x => x.Minute != m)) { slot.Minute = m; app.Changed(); }
-                time.Text = Config.TimeText(slot.Minute);
-                level.AccessibleName = "Strength from " + time.Text; remove.AccessibleName = "Remove " + time.Text;
-            };
-            y += 38;
-        }
-        Flat("Add a time", "Add a time", 18, y, 88).Click += (o, e) =>
-        {
-            int m = 21 * 60;
-            while (c.Slots.Any(x => x.Minute == m)) m = (m + 30) % 1440;
-            var now = c.Current(m);
-            var slot = new Slot { Minute = m, Strength = now == null ? 50 : now.Strength };
-            c.Slots.Add(slot); app.Changed(); Rebuild(slot);
-        };
-        y += 44;
-        Rule(y);
-        y += 16;
-
-        var idle = new List<Control>();
-        Check("When the PC is idle for", c.Idle, 24, y, v => { c.Idle = v; foreach (var x in idle) x.Enabled = v; app.Changed(); });
-        y += 34;
-        var min = Box("Idle minutes", c.IdleMinutes.ToString(), 42, y + 1, 36);
-        body.Controls.Add(new Label { Text = "min", Location = P(82, y), Size = S(40, 28), TextAlign = ContentAlignment.MiddleLeft });
-        min.Leave += (o, e) =>
-        {
-            int n;
-            if (int.TryParse(min.Text, out n) && n != c.IdleMinutes) { c.IdleMinutes = Config.Clamp(n, 1, 999); app.Changed(); }
-            min.Text = c.IdleMinutes.ToString();
-        };
-        idle.Add(min); idle.Add(Level("Strength when idle", c.IdleStrength, y, v => { c.IdleStrength = v; app.Changed(); }));
-        y += 36;
-        Check("Only while night light is already on", c.IdleOnlyWhenOn, 42, y, v => { c.IdleOnlyWhenOn = v; app.Changed(); });   // stays enabled: Windows draws disabled text black
-        y += 34;
-        Check("Brightness 0 too", c.IdleDark, 42, y, v => { c.IdleDark = v; app.Changed(); });
-        foreach (var x in idle) x.Enabled = c.Idle;
-        y += 38;
-        Rule(y);
+        body.Controls.Add(new Label { Text = "When rules overlap, an idle rule beats an always rule, and the lower one in the list wins. Where a rule leaves something as is, the rule above it decides it.", ForeColor = Look.Soft, Location = P(22, y), Size = S(392, 58) });
+        y += 66;
+        for (int i = 0; i < c.Rules.Count; i++) { Line(y); y = Block(c, i, y + 12) + 8; }
+        Line(y);
+        var add = Flat("Add a rule", "Add a rule", 18, y + 10, 96);
+        add.Name = "add";
+        add.Click += (o, e) => { var r = new Rule { From = 21 * 60, To = 7 * 60 }; c.Rules.Add(r); app.Changed(); Rebuild(r, "title"); };
+        y += 52;
+        Line(y);
         y += 16;
         Check("Start with Windows", App.AtLogin, 24, y, v => App.AtLogin = v);
         y += 36;
-        body.Controls.Add(new Label { Text = "Click the tray icon for brightness. Double-click it for bed mode: brightness 0 and night light 100%.", ForeColor = Look.Soft, Location = P(22, y), Size = S(392, 40) });
-        y += 50;
-        body.Size = S(438, y);
-        ClientSize = new Size(body.Width, body.Top + body.Height);
+        body.Controls.Add(new Label { Text = "Click the tray icon for brightness. Double-click it for bed mode: brightness 0 and night light 100%, above every rule. Right-click it to pause the rules.", ForeColor = Look.Soft, Location = P(22, y), Size = S(392, 58) });
+        y += 70;
+        // Taller than most of the screen: it scrolls.
+        int w = (int)(438 * k), h = (int)(y * k), max = Screen.FromControl(this).WorkingArea.Height * 9 / 10 - (Height - ClientSize.Height);
+        bool tall = h > max;
+        body.AutoScrollMinSize = new Size(0, h);
+        ClientSize = new Size(w + (tall ? SystemInformation.VerticalScrollBarWidth : 0), tall ? max : h);
+        body.Size = ClientSize;
         body.ResumeLayout();
+        body.AutoScrollPosition = new Point(-at.X, -at.Y);
+        var area = Screen.FromControl(this).WorkingArea;
+        if (Visible && Bottom > area.Bottom) Top = Math.Max(area.Top, area.Bottom - Height);
+    }
+
+    // One rule: a switch with its name, then its times and days, when, brightness, night light and name.
+    int Block(Config c, int i, int y)
+    {
+        var r = c.Rules[i];
+        string n = "Rule " + (i + 1), lower = "rule " + (i + 1);
+        var on = Tagged(new CheckBox { Checked = r.On, Font = Look.Head, Location = P(24, y + 1), Size = S(234, 28), AutoEllipsis = true, UseMnemonic = false }, r, "title");
+        Action named = () => { on.Text = r.Title(); on.AccessibleName = n + ": " + r.Title(); };
+        Action changed = () => { named(); app.Changed(); };
+        named();
+        on.CheckedChanged += (o, e) => { r.On = on.Checked; app.Changed(); };
+        body.Controls.Add(on);
+        Tagged(Flat("Copy", "Copy " + lower, 262, y, 56), r, "copy").Click += (o, e) =>
+        {
+            var x = r.Copy();
+            c.Rules.Insert(i + 1, x);
+            if (picking.Contains(r)) picking.Add(x);
+            app.Changed(); Rebuild(x, "title");
+        };
+        var up = Tagged(Flat("\u2191", "Move " + lower + " up", 322, y, 30), r, "up");
+        up.Visible = i > 0;
+        up.Click += (o, e) => Shift(i, i - 1);
+        var down = Tagged(Flat("\u2193", "Move " + lower + " down", 354, y, 30), r, "down");
+        down.Visible = i < c.Rules.Count - 1;
+        down.Click += (o, e) => Shift(i, i + 1);
+        Tagged(Flat("\u00D7", "Remove " + lower, 386, y, 30), r, "remove").Click += (o, e) =>
+        {
+            c.Rules.RemoveAt(i); picking.Remove(r); app.Changed();
+            Rebuild(i < c.Rules.Count ? c.Rules[i] : null, "title");
+        };
+        y += 36;
+
+        Words("From", 42, y, 44);
+        var from = Box(n + " from", Config.TimeText(r.From), 86, y + 1, 84);
+        Words("to", 176, y, 24);
+        var to = Box(n + " to", Config.TimeText(r.To), 202, y + 1, 84);
+        from.Leave += (o, e) => { int m; if (Config.TryTime(from.Text, out m) && m != r.From) { r.From = m; changed(); } from.Text = Config.TimeText(r.From); };
+        to.Leave += (o, e) => { int m; if (Config.TryTime(to.Text, out m) && m != r.To) { r.To = m; changed(); } to.Text = Config.TimeText(r.To); };
+        int pick = picking.Contains(r) ? 3 : Array.IndexOf(new[] { 127, 62, 65 }, r.Days);
+        if (pick < 0) pick = 3;
+        if (pick == 3) picking.Add(r);
+        Tagged(Pick(n + " days it starts on", new[] { "Every day", "Weekdays", "Weekends", "Pick days" }, pick, 296, y + 1, 118, v =>
+        {
+            if (v == 3) { if (picking.Add(r)) Rebuild(r, "days"); return; }
+            r.Days = new[] { 127, 62, 65 }[v];
+            changed();
+            if (picking.Remove(r)) Rebuild(r, "days");
+        }), r, "days");
+        y += 34;
+        if (pick == 3)
+        {
+            var f = CultureInfo.CurrentCulture.DateTimeFormat;
+            for (int j = 0; j < 7; j++)
+            {
+                int d = ((int)f.FirstDayOfWeek + j) % 7;
+                var b = new RoundButton { Text = f.AbbreviatedDayNames[d], AccessibleName = f.DayNames[d], On = (r.Days >> d & 1) != 0, Location = P(42 + j * 53, y + 2), Size = S(50, 28), Tag = r };
+                b.Click += (o, e) => { r.Days ^= 1 << d; b.On = !b.On; changed(); };
+                body.Controls.Add(b);
+            }
+            y += 36;
+        }
+
+        Words("When", 42, y, 80);
+        TextBox min = null;
+        Label minText = null;
+        Pick(n + " when", new[] { "Always", "When idle for" }, r.Idle > 0 ? 1 : 0, 124, y + 1, 140, v =>
+        {
+            int m;
+            r.Idle = v == 0 ? 0 : int.TryParse(min.Text, out m) ? Config.Clamp(m, 1, 999) : 5;
+            min.Visible = minText.Visible = v == 1;
+            changed();
+        });
+        min = Box(n + " idle minutes", (r.Idle > 0 ? r.Idle : 5).ToString(), 272, y + 1, 40);
+        minText = Words("min", 316, y, 40);
+        min.Visible = minText.Visible = r.Idle > 0;
+        min.Leave += (o, e) =>
+        {
+            int m;
+            if (r.Idle > 0 && int.TryParse(min.Text, out m) && Config.Clamp(m, 1, 999) != r.Idle) { r.Idle = Config.Clamp(m, 1, 999); changed(); }
+            min.Text = (r.Idle > 0 ? r.Idle : 5).ToString();
+        };
+        y += 34;
+
+        Words("Brightness", 42, y, 82);
+        Slider bs = null;
+        Label bl = null;
+        Pick(n + " brightness", new[] { "Leave as is", "Set to" }, r.Bright >= 0 ? 1 : 0, 124, y + 1, 110, v =>
+        {
+            r.Bright = v == 0 ? -1 : bs.Value;
+            bs.Visible = bl.Visible = v == 1;
+            changed();
+        });
+        bs = Level(n + " brightness level", r.Bright >= 0 ? r.Bright : 0, 0, 242, y, out bl, v => { r.Bright = v; changed(); });
+        bs.Visible = bl.Visible = r.Bright >= 0;
+        y += 34;
+
+        Words("Night light", 42, y, 82);
+        Slider ls = null;
+        Label ll = null;
+        Pick(n + " night light", new[] { "Leave as is", "Off", "Set to" }, r.Light < 0 ? 0 : r.Light == 0 ? 1 : 2, 124, y + 1, 110, v =>
+        {
+            r.Light = v == 0 ? -1 : v == 1 ? 0 : ls.Value;
+            ls.Visible = ll.Visible = v == 2;
+            changed();
+        });
+        ls = Level(n + " night light strength", r.Light > 0 ? r.Light : 50, 1, 242, y, out ll, v => { r.Light = v; changed(); });
+        ls.Visible = ll.Visible = r.Light > 0;
+        y += 34;
+
+        Words("Name", 42, y, 82);
+        var name = Box(n + " name", r.Name, 124, y + 1, 290);
+        name.TextAlign = HorizontalAlignment.Left;
+        name.Leave += (o, e) =>
+        {
+            string x = name.Text.Replace("\r", "").Replace("\n", " ").Trim();
+            if (x != r.Name) { r.Name = x; changed(); }
+            name.Text = r.Name;
+        };
+        return y + 34;
     }
 }
 
@@ -1108,12 +1557,14 @@ class App : ApplicationContext
     readonly Flyout panel;
     readonly Latest lightJob = new Latest(NightLight.Set);
     SettingsWindow window;
-    bool bed, dark;
+    bool bed;
+    DateTime pauseTo;           // what "Pause rules until" offers, worked out when the menu opens
     int asked;                  // goes up when the brightness changes, so a slow read from before can't undo it
 
     public App(bool quiet, EventWaitHandle show)
     {
-        Engine = new Engine(Config.Load(), NightLight.Set, NightLight.Strength);
+        Engine = new Engine(Config.Load(), NightLight.Set, NightLight.Strength, Bright);
+        if (Engine.Cfg.Upgraded) Save();
         ui = SynchronizationContext.Current as WindowsFormsSynchronizationContext ?? new WindowsFormsSynchronizationContext();
         Screens.Settled = () => ui.Post(x => ReadBrightness(), null);
         Screens.Start();
@@ -1123,7 +1574,21 @@ class App : ApplicationContext
         var menu = new ContextMenuStrip();
         var bedItem = new ToolStripMenuItem("Bed mode", null, (o, e) => ToggleBed());
         menu.Items.Add(bedItem);
-        menu.Opening += (o, e) => bedItem.Checked = Engine.Bed;
+        var hour = new ToolStripMenuItem("Pause rules for 1 hour", null, (o, e) => Pause(DateTime.Now.AddHours(1)));
+        var night = new ToolStripMenuItem("", null, (o, e) => Pause(pauseTo));
+        var resume = new ToolStripMenuItem("", null, (o, e) => Pause(DateTime.MinValue));
+        menu.Items.AddRange(new ToolStripItem[] { hour, night, resume });
+        menu.Opening += (o, e) =>
+        {
+            var now = DateTime.Now;
+            bool paused = Engine.IsPaused(now);
+            bedItem.Checked = Engine.Bed;
+            pauseTo = Engine.PauseEnd(now);
+            night.Text = "Pause rules until " + Config.When(pauseTo, now);
+            resume.Text = "Resume rules (paused until " + Config.When(Engine.Paused, now) + ")";
+            hour.Visible = night.Visible = !paused;
+            resume.Visible = paused;
+        };
         menu.Items.Add("Settings", null, (o, e) => Open());
         menu.Items.Add("Quit", null, (o, e) => Quit());
         tray = new NotifyIcon { Icon = new Icon(Assembly.GetExecutingAssembly().GetManifestResourceStream("icon.ico"), SystemInformation.SmallIconSize), ContextMenuStrip = menu, Visible = true };
@@ -1153,7 +1618,7 @@ class App : ApplicationContext
     // Two schedules would fight, so Windows' own one is off while this runs. Quit gives it back.
     bool TakeSchedule()
     {
-        if (Engine.Cfg.Slots.Count == 0 || !NightLight.WindowsSchedule) return false;
+        if (!Engine.Cfg.Rules.Any(r => r.On && r.Light >= 0) || !NightLight.WindowsSchedule) return false;
         NightLight.WindowsSchedule = false;
         Engine.Cfg.TookSchedule = true;
         Save();
@@ -1200,19 +1665,20 @@ class App : ApplicationContext
 
     public void SetBrightness(int v) { asked++; Brightness = v; Screens.Set(v); }
 
+    // From the rules: a percent, or old values going back, read again once the screens have settled.
+    void Bright(int v, bool top) { asked++; Brightness = v >= 0 ? v : -2; Screens.Want(v, top); }
+
+    // Rules off until then, MinValue to resume. Night light goes off and brightness back, as with no rule. Bed mode stays.
+    void Pause(DateTime until) { Engine.Paused = until; Tick(); }
+
     void Tick()
     {
         bool took = false;
         try { took = TakeSchedule(); } catch (Exception e) { Engine.Error = e.Message; }
         // Windows turns Night Light off about a second after its schedule goes, so the strength waits for the next tick.
+        bool ruleLight = Engine.Cfg.RuleLight;
         if (!took) Engine.Tick(DateTime.Now, Native.IdleMs(), Native.FullScreen);
-        if (Engine.Dark != dark)
-        {
-            dark = Engine.Dark;
-            asked++;
-            Brightness = dark ? 0 : -2;         // read again once the screens have settled
-            Screens.Bed(dark);
-        }
+        if (Engine.Cfg.RuleLight != ruleLight) Save();
         if (Engine.Bed != bed)
         {
             bed = Engine.Bed;
@@ -1222,26 +1688,10 @@ class App : ApplicationContext
         string s = Status();
         Refill();
         if (window != null) window.ShowStatus(s);
-        s = "Night light: " + s;
         tray.Text = s.Length > 63 ? s.Substring(0, 63) : s;
     }
 
-    // "until 11:00 AM": when what is showing now changes by itself.
-    public string Until()
-    {
-        int m = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
-        Slot now = Engine.Cfg.Current(m), next = Engine.Cfg.Next(m);
-        if (Engine.Bed) next = Engine.Cfg.Slots.Where(x => x.Strength == 0).OrderBy(x => (x.Minute - m + 1439) % 1440).FirstOrDefault();
-        return next == null || (next == now && !Engine.Bed) ? "" : "until " + Config.TimeText(next.Minute);
-    }
-
-    public string Status()
-    {
-        if (Engine.Error != null) return Engine.Error;
-        Slot now = Engine.Cfg.Current(DateTime.Now.Hour * 60 + DateTime.Now.Minute);
-        if (now == null && !Engine.Bed) return "No times set";
-        return ((Engine.Bed ? "Bed mode" : now.Strength == 0 ? "Off" : now.Strength + "%") + " " + Until()).Trim();
-    }
+    public string Status() { return Engine.Status(DateTime.Now); }
 
     public void Changed() { later.Stop(); later.Start(); }
 
@@ -1345,44 +1795,191 @@ static class Test
         }
         Is("25:00 is refused", Config.TryTime("25:00", out m), false);
 
-        var c = Config.Parse(new[] { "at 23:00 50", "at 11:00 0", "junk", "idle 1", "idle-minutes x" });
-        Is("settings file comes back", Config.Parse(c.Text().Split(new[] { "\r\n" }, StringSplitOptions.None)).Text(), c.Text());
+        Func<string, DateTime> T = s => DateTime.Parse(s, CultureInfo.InvariantCulture);
+        Func<string, string, string> W = (a, b) => Config.When(T("2026-12-" + a), T("2026-12-" + b));
+        Func<string, string[]> lines = s => s.Split(new[] { "\r\n" }, StringSplitOptions.None);
 
-        int level = -1, writes = 0;
+        // Settings: the old format becomes rules, and the new one comes back exactly.
+        var franco = Config.Parse(new[] { "at 11:00 0", "at 23:00 50", "idle 1", "idle-minutes 3", "idle-strength 100", "idle-only-when-on 1", "took-windows-schedule 1", "bed-light -1", "bed-slider -1", "idle-dark 1" });
+        Is("old settings become rules", franco.Text(), "rule on 23:00-11:00 days=every when=always brightness=as-is light=50\r\nrule on 23:00-11:00 days=every when=idle-3min brightness=0 light=100\r\ntook-windows-schedule 1\r\nbed-light -1\r\nbed-slider -1\r\nrule-light 0\r\n");
+        Is("and get saved in the new format", franco.Upgraded + " " + Config.Parse(lines(franco.Text())).Upgraded, "True False");
+        Is("a rule without a name says what it does", franco.Rules[1].Title(), "Idle 3 min: brightness 0%, night light 100%");
+        var old = Config.Parse(new[] { "at 23:00 50", "at 02:00 70", "at 11:00 0", "idle 0", "idle-minutes 7", "idle-strength 0", "idle-only-when-on 0", "idle-dark 0" });
+        Is("two night times, idle off, idle all day", string.Join(" | ", old.Rules.Select(x => x.Line())),
+            "rule on 02:00-11:00 days=every when=always brightness=as-is light=70 | rule on 23:00-02:00 days=every when=always brightness=as-is light=50 | rule off 00:00-00:00 days=every when=idle-7min brightness=as-is light=off");
+        Is("idle only when on covers the whole night", Config.Parse(new[] { "at 23:00 50", "at 02:00 70", "at 11:00 0", "idle 1", "idle-minutes 4" }).Rules.Last().Line(),
+            "rule on 23:00-11:00 days=every when=idle-4min brightness=as-is light=100");
+        var fresh = Config.Parse(Config.Defaults);
+        Is("a new install: the night rule, and an idle one to switch on", fresh.Rules.Count + " " + fresh.Rules[0].On + " " + fresh.Rules[1].On + " " + fresh.Upgraded, "2 True False False");
+        var rich = Config.Parse(new[] { "rule off 07:30-09:00 days=mon,wed,fri when=always brightness=40 light=off name=Morning  coffee",
+            "rule on 12:00-12:00 days=weekends when=idle-12min brightness=as-is light=as-is", "rule on 21:00-07:00 days=none when=always brightness=100 light=1",
+            "rule on 25:00-07:00 days=every when=always", "junk", "took-windows-schedule 0", "bed-light 30", "bed-slider 45" });
+        Is("rules come back exactly", Config.Parse(lines(rich.Text())).Text(), rich.Text());
+        Is("a rule with a bad time is skipped", rich.Rules.Count, 3);
+        Is("names keep their spaces", rich.Rules[0].Name + "|" + rich.Rules[0].Title(), "Morning  coffee|Morning  coffee");
+        Is("days are read", rich.Rules[0].Days, 2 | 8 | 32);
+        Is("the rest is kept", rich.TookSchedule + " " + rich.BedLight + " " + rich.BedSlider, "False 30 45");
+        Is("old lines in a new file are left out", Config.Parse(new[] { "rule on 23:00-11:00 days=every when=always light=50", "at 12:00 20", "took-windows-schedule 0" }).Rules.Count, 1);
+
+        // Windows of time.
+        var night = franco.Rules[0];
+        Is("a window crosses midnight", night.Covers(T("2026-12-16 02:00")), true);
+        Is("it holds its start", night.Covers(T("2026-12-15 23:00")), true);
+        Is("but not its end", night.Covers(T("2026-12-16 11:00")) + " " + night.Covers(T("2026-12-16 10:59")), "False True");
+        Is("nor the day", night.Covers(T("2026-12-16 15:00")), false);
+        Is("it ends at 11 AM the next day", night.Ends(T("2026-12-15 23:30")), T("2026-12-16 11:00"));
+        var friday = Rule.Parse("rule on 23:00-11:00 days=fri when=always brightness=as-is light=50");
+        Is("a Friday night rule still holds at 2 AM Saturday", friday.Covers(T("2026-12-19 02:00")), true);
+        Is("but not on Saturday night", friday.Covers(T("2026-12-19 23:30")), false);
+        Is("and 2 AM Friday is Thursday's night", friday.Covers(T("2026-12-18 02:00")), false);
+        Is("the next one starts a week later", friday.Next(T("2026-12-19 12:00")), T("2026-12-25 23:00"));
+        var allDay = Rule.Parse("rule on 12:00-12:00 days=every when=always brightness=as-is light=20");
+        Is("from = to is all day", allDay.Covers(T("2026-12-16 11:59")) + " " + allDay.Ends(T("2026-12-16 11:59")), "True " + T("2026-12-16 12:00"));
+        Is("and never ends by itself", Engine.Until(allDay, T("2026-12-16 13:00")), DateTime.MaxValue);
+        Is("the wall clock counts on the night clocks change", night.Covers(T("2026-03-08 02:30")) + " " + night.Ends(T("2026-03-08 03:30")), "True " + T("2026-03-08 11:00"));
+
+        // Night light from rules, with idle on top.
+        var c = Config.Parse(new[] { "at 23:00 50", "at 11:00 0", "junk", "idle 1", "idle-minutes x" });
+        Is("settings file comes back", Config.Parse(lines(c.Text())).Text(), c.Text());
+        int level = 0, writes = 0;
         bool game = false;
-        var engine = new Engine(c, v => { level = v; writes++; }, () => level);
-        Action<string, uint> at = (t, idle) => engine.Tick(DateTime.Parse("2026-12-15 " + t, CultureInfo.InvariantCulture), idle * 60000, () => game);
-        at("22:59", 0); Is("off before 11 PM", level, 0);
+        var shown = new List<string>();
+        var engine = new Engine(c, v => { level = v; writes++; }, () => level, (v, top) => shown.Add(v + (top ? " top" : "")));
+        Action<string, uint> at = (t, idle) => engine.Tick(T("2026-12-15 " + t), idle * 60000, () => game);
+        at("22:59", 0); Is("no rule before 11 PM: left alone", level + " " + writes, "0 0");
         at("22:59", 30); Is("idle in the evening changes nothing", level, 0);
         at("23:00", 0); Is("50% at 11 PM", level, 50);
+        Is("the status says until when", engine.Status(T("2026-12-15 23:00")), "Night light 50% until " + W("16 11:00", "15 23:00"));
         at("23:10", 4); Is("4 minutes is not idle", level, 50);
         at("23:11", 5); Is("100% after 5 idle minutes", level, 100);
+        Is("and the status says idle", engine.Status(T("2026-12-15 23:11")), "Idle: night light 100% until you move the mouse");
         at("23:12", 0); Is("back to 50% on input", level, 50);
         level = 70; at("23:30", 0); Is("a change by hand is kept", level, 70);
         at("23:40", 5); at("23:41", 0); Is("and comes back after idle", level, 70);
         game = true; at("23:50", 20); Is("a full screen game is not idle", level, 70);
         game = false; at("23:51", 20); Is("idle once the game closes", level, 100);
         at("03:00", 200); Is("still 100% at 3 AM", level, 100);
-        at("11:00", 600); Is("off at 11 AM even if idle", level, 0);
+        at("11:00", 600); Is("off at 11 AM even if idle: the last night light rule ended", level, 0);
         at("11:05", 0); Is("stays off on input", level, 0);
         int had = writes; at("12:00", 0); at("12:01", 0); Is("no writes when nothing changes", writes, had);
-        at("23:02", 0); level = 0; at("23:03", 30); Is("turned off by hand: idle leaves it off", level, 0);
-        level = 50; at("23:04", 30); Is("turned on by hand: idle works", level, 100);
+        Is("the status says what comes next", engine.Status(T("2026-12-15 12:01")), "No rule now. Next at " + W("15 23:00", "15 12:01"));
+        level = 30; at("12:02", 0); Is("no rule: a strength set by hand stays", level, 30);
         at("23:05", 0); level = 0; engine.Again(); at("23:06", 0); Is("set again after Windows changed it", level, 50);
-        had = writes; c.Slots.Clear(); at("12:02", 0); Is("no times: leaves it alone", writes, had);
+        Is("night light rules leave brightness alone", string.Join(",", shown), "-1");
+        c.Rules.Clear(); at("23:07", 0); Is("rules removed at night: night light off", level, 0);
+        had = writes; at("23:08", 0); at("23:09", 0); Is("no rules: leaves it alone", writes, had);
 
-        var dim = new Engine(Config.Parse(new[] { "at 23:00 50", "at 11:00 0", "idle 1", "idle-minutes 3", "idle-strength 100", "idle-dark 1" }), v => { level = v; }, () => level);
-        Action<string, uint> dt = (t, idle) => dim.Tick(DateTime.Parse("2026-12-15 " + t, CultureInfo.InvariantCulture), idle * 60000, () => false);
-        dt("22:00", 30); Is("idle before 11 PM: screens stay lit", dim.Dark, false);
-        dt("23:00", 0); dt("23:05", 3); Is("idle at night: brightness 0 and 100%", dim.Dark + " " + level, "True 100");
-        dt("23:06", 0); Is("input: lit again at 50%", dim.Dark + " " + level, "False 50");
-        dim.Cfg.IdleDark = false; dt("23:10", 3); Is("brightness option off: only the strength", dim.Dark + " " + level, "False 100");
-        Is("idle-dark is saved", Config.Parse(dim.Cfg.Text().Split(new[] { "\r\n" }, StringSplitOptions.None)).IdleDark, false);
+        // A restart in the day after a night the app didn't see end: night light goes off, but only if a rule put it on.
+        var night1 = Config.Parse(lines(franco.Text()));
+        level = 0;
+        new Engine(night1, v => level = v, () => level, (v, top) => { }).Tick(T("2026-12-15 23:30"), 0, () => false);
+        Is("a rule's night light is kept on disk", level + " " + night1.RuleLight + " " + night1.Text().Contains("rule-light 1"), "50 True True");
+        var day1 = Config.Parse(lines(night1.Text()));
+        new Engine(day1, v => level = v, () => level, (v, top) => { }).Tick(T("2026-12-16 13:00"), 0, () => false);
+        Is("a restart at 1 PM turns it off", level + " " + day1.RuleLight, "0 False");
+        level = 30;
+        new Engine(Config.Parse(lines(day1.Text())), v => level = v, () => level, (v, top) => { }).Tick(T("2026-12-16 14:00"), 0, () => false);
+        Is("one set by hand stays after a restart", level, 30);
 
+        // Which rule wins.
+        level = 0;
+        var pr = new Engine(Config.Parse(new[] {
+            "rule on 00:00-00:00 days=every when=idle-5min brightness=as-is light=90",
+            "rule on 20:00-08:00 days=every when=always brightness=as-is light=40",
+            "rule on 22:00-06:00 days=every when=always brightness=as-is light=60",
+            "rule off 21:00-09:00 days=every when=always brightness=as-is light=10" }), v => level = v, () => level, (v, top) => { });
+        Action<string, uint> pt = (t, idle) => pr.Tick(T("2026-12-" + t), idle * 60000, () => false);
+        pt("15 21:00", 0); Is("one rule", level, 40);
+        pt("15 21:30", 0); Is("a rule that is off is ignored", level, 40);
+        pt("15 22:00", 0); Is("the lower rule wins where they overlap", level, 60);
+        pt("15 22:10", 5); Is("an idle rule beats always rules, even from the top", level, 90);
+        pt("15 22:11", 0); Is("input: back to the lower rule", level, 60);
+        pt("16 06:00", 0); Is("back to the upper rule when the lower one ends", level, 40);
+        pt("16 08:00", 0); Is("night light off when the last rule ends", level, 0);
+        pt("16 12:00", 10); Is("an all day idle rule works in the day too", level, 90);
+        pt("16 12:01", 0); Is("and puts back what showed", level, 0);
+        Is("an idle rule that waits says so", pr.Status(T("2026-12-16 12:01")), "Idle rule ready: night light 90% after 5 min idle");
+        var sep = new Engine(Config.Parse(new[] {
+            "rule on 22:00-06:00 days=every when=always brightness=30 light=50",
+            "rule on 23:00-01:00 days=every when=always brightness=as-is light=80" }), v => level = v, () => level, (v, top) => shown.Add("b" + v));
+        shown.Clear();
+        sep.Tick(T("2026-12-15 23:30"), 0, () => false);
+        Is("brightness and night light are decided apart", level + " " + string.Join(",", shown), "80 b30");
+        Is("and the status names both", sep.Status(T("2026-12-15 23:30")), "Night light 80% until " + W("16 01:00", "15 23:30") + ". Brightness 30% until " + W("16 06:00", "15 23:30"));
+
+        // Brightness on two pretend monitors; the second one counts 0 to 50.
+        var mons = new[] { new uint[] { 0, 80, 100 }, new uint[] { 0, 40, 50 } };
+        Screens.FilePath = Path.Combine(Path.GetTempPath(), "twinkle-night-test-" + Environment.TickCount + ".txt");
+        Screens.Settle = 0;
+        Screens.Monitors = f => { for (int i = 0; i < mons.Length; i++) f("m" + i, i == 0, (IntPtr)i); };
+        Screens.Read = (IntPtr h, out uint lo, out uint now, out uint hi) => { var x = mons[(int)h]; lo = x[0]; now = x[1]; hi = x[2]; return true; };
+        Screens.Write = (h, v) => { mons[(int)h][1] = v; return true; };
+        Func<string> screens = () => mons[0][1] + " " + mons[1][1];
+        Action<uint, uint> put = (a, b) => { mons[0][1] = a; mons[1][1] = b; };
+        Action<int, bool> want = (v, top) => { Screens.Want(v, top); Screens.Pass(false); };
+        Action<int> hand = v => { Screens.Set(v); Screens.Pass(false); };
+
+        var idler = new Engine(Config.Parse(lines(franco.Text())), v => level = v, () => level, want);
+        Action<string, uint> it = (t, idle) => idler.Tick(T("2026-12-" + t), idle * 60000, () => false);
+        it("15 22:00", 0); Is("no rule: screens as they are", screens(), "80 40");
+        it("15 23:00", 0); it("15 23:05", 3); Is("idle at night: brightness 0 on every screen", screens(), "0 0");
+        Is("with the old values in the file", File.ReadAllText(Screens.FilePath), "80 m0\r\n40 m1");
+        it("15 23:06", 0); Is("input: the old brightness is back, the file gone", screens() + " " + File.Exists(Screens.FilePath), "80 40 False");
+        hand(60); it("15 23:10", 3); it("15 23:11", 0); Is("a brightness set by hand comes back after idle", screens(), "60 30");
+
+        put(80, 40);
+        var dim = new Engine(Config.Parse(new[] {
+            "rule on 23:00-11:00 days=every when=always brightness=30 light=as-is",
+            "rule on 23:00-11:00 days=every when=idle-3min brightness=0 light=as-is" }), v => level = v, () => level, want);
+        Action<string, uint> dt = (t, idle) => dim.Tick(T("2026-12-" + t), idle * 60000, () => false);
+        dt("15 22:00", 0); dt("15 23:00", 0); Is("a rule sets the brightness", screens(), "30 15");
+        dt("15 23:10", 3); Is("an idle rule on top of it", screens(), "0 0");
+        dt("15 23:11", 0); Is("input: back to the rule's brightness", screens(), "30 15");
+        hand(60); dt("15 23:20", 3); dt("15 23:21", 0); Is("a change by hand comes back after idle", screens(), "60 30");
+        dt("16 11:00", 0); Is("and wins over the old brightness when the window ends", screens() + " " + File.Exists(Screens.FilePath), "60 30 False");
+
+        put(80, 40);
+        var steps = new Engine(Config.Parse(new[] {
+            "rule on 23:00-02:00 days=every when=always brightness=50 light=as-is",
+            "rule on 02:00-11:00 days=every when=always brightness=0 light=as-is" }), v => level = v, () => level, want);
+        Action<string> st = t => steps.Tick(T("2026-12-" + t), 0, () => false);
+        st("15 23:00"); st("16 02:00"); Is("from one rule to the next", screens(), "0 0");
+        st("16 11:00"); Is("the window ends: back to the brightness from before, not the first rule's", screens(), "80 40");
+
+        put(0, 0);
+        Config.Write(Screens.FilePath, "80 m0\r\n40 m1");
+        Screens.Load();
+        var crash = new Engine(Config.Parse(new[] { "rule on 23:00-11:00 days=every when=always brightness=30 light=as-is" }), v => level = v, () => level, want);
+        crash.Tick(T("2026-12-15 23:30"), 0, () => false); Is("after a crash a rule still sets its brightness", screens(), "30 15");
+        crash.Tick(T("2026-12-16 11:00"), 0, () => false); Is("and the brightness from before the crash comes back", screens(), "80 40");
+        put(0, 0);
+        Config.Write(Screens.FilePath, "80 m0\r\n40 m1");
+        Screens.Load();
+        want(Channel.Release, false); Is("a crash with no rule now: the screens come back at the start", screens() + " " + File.Exists(Screens.FilePath), "80 40 False");
+
+        // Pause.
+        put(80, 40); level = 0;
+        var pz = new Engine(Config.Parse(new[] { "rule on 23:00-11:00 days=every when=always brightness=30 light=50" }), v => level = v, () => level, want);
+        Action<string> zt = t => pz.Tick(T("2026-12-" + t), 0, () => false);
+        zt("15 23:30"); Is("before the pause", level + " " + screens(), "50 30 15");
+        pz.Paused = T("2026-12-16 00:30"); zt("15 23:31"); Is("paused: night light off and brightness back", level + " " + screens(), "0 80 40");
+        Is("the status says until when", pz.Status(T("2026-12-15 23:31")), "Rules paused until " + W("16 00:30", "15 23:31"));
+        pz.Bed = true; zt("15 23:40"); Is("bed mode still works while paused", level + " " + screens(), "100 0 0");
+        pz.Bed = false; zt("15 23:41"); Is("and ends back in the pause", level + " " + screens(), "0 80 40");
+        zt("16 00:30"); Is("rules come back when the pause ends", level + " " + screens(), "50 30 15");
+        Is("pause until the end of the night", pz.PauseEnd(T("2026-12-16 01:00")), T("2026-12-16 11:00"));
+        Is("in the evening it skips the night to come", pz.PauseEnd(T("2026-12-15 22:00")), T("2026-12-16 11:00"));
+        Is("and from noon too", pz.PauseEnd(T("2026-12-16 12:00")), T("2026-12-17 11:00"));
+        var morning = new Engine(Config.Parse(new[] { "rule on 07:00-09:00 days=every when=always brightness=40 light=as-is" }), v => { }, () => 0, (v, top) => { });
+        Is("or until 6 AM when no night starts before it", morning.PauseEnd(T("2026-12-16 12:00")), T("2026-12-17 06:00"));
+        File.Delete(Screens.FilePath);
+
+        // Bed mode.
         level = -1;
-        var bed = new Engine(Config.Parse(new[] { "at 23:00 50", "at 11:00 0" }), v => { level = v; writes++; }, () => level);
-        Action<string> tick = t => bed.Tick(DateTime.Parse("2026-12-" + t, CultureInfo.InvariantCulture), 0, () => false);
+        var bed = new Engine(Config.Parse(new[] { "at 23:00 50", "at 11:00 0" }), v => { level = v; writes++; }, () => level, (v, top) => { });
+        Action<string> tick = t => bed.Tick(T("2026-12-" + t), 0, () => false);
         tick("15 22:00"); bed.Bed = true; tick("15 22:00:02"); Is("bed mode is 100% before the night starts", level, 100);
+        Is("and says when it ends", bed.Status(T("2026-12-15 22:00:02")), "Bed mode until " + W("16 11:00", "15 22:00:02"));
         tick("15 23:00"); Is("and stays on when it starts", level + " " + bed.Bed, "100 True");
         tick("16 10:59:59"); Is("and until the night ends", level + " " + bed.Bed, "100 True");
         tick("16 11:00:01"); Is("off at 11 AM", level + " " + bed.Bed, "0 False");
@@ -1391,13 +1988,18 @@ static class Test
         tick("16 23:00"); level = 65; bed.Bed = true; tick("17 00:10"); bed.Bed = false; tick("17 00:11"); Is("back to a strength set by hand", level, 65);
         bed.Bed = true; tick("17 00:12"); tick("20 09:00"); Is("off if the PC slept through 11 AM", level + " " + bed.Bed, "65 False");
         had = writes; tick("20 09:01"); Is("then no more writes", writes, had);
+        var early = new Engine(Config.Parse(new[] { "rule on 20:00-07:00 days=every when=always brightness=as-is light=40" }), v => level = v, () => level, (v, top) => { });
+        early.Tick(T("2026-12-15 21:00"), 0, () => false); early.Bed = true; early.Tick(T("2026-12-16 01:00"), 0, () => false);
+        Is("bed mode ends with the night rule it started in", early.BedEnds, T("2026-12-16 07:00"));
+        early.Tick(T("2026-12-16 07:00"), 0, () => false); Is("and night light goes off with it", level + " " + early.Bed, "0 False");
+
 
         var wheel = new Notches();
         Is("a full notch counts once", wheel.Add(120) + " " + wheel.Add(-120), "1 -1");
         Is("small steps add up", wheel.Add(50) + " " + wheel.Add(50) + " " + wheel.Add(50) + " " + wheel.Add(90), "0 0 1 1");
 
         bool fail = true; level = 0;
-        var broken = new Engine(Config.Parse(new[] { "at 00:00 50" }), v => { if (fail) throw new Exception("no"); level = v; }, () => level);
+        var broken = new Engine(Config.Parse(new[] { "at 00:00 50" }), v => { if (fail) throw new Exception("no"); level = v; }, () => level, (v, top) => { });
         broken.Tick(DateTime.Now, 0, () => false); Is("a failed write is reported", broken.Error, "no");
         fail = false; broken.Tick(DateTime.Now, 0, () => false); Is("and tried again", level + " " + broken.Error, "50 ");
         Console.WriteLine(bad == 0 ? "all passed" : bad + " failed");
